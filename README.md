@@ -31,6 +31,26 @@ CFTS nominally supports both National Instruments and TDT hardware. Those using 
 
 For TDT hardware, only the RZ6 is currently supported; however, the RZ6 is standard so no customization should be needed to run CFTS on top of the RZ6.
 
+## Inspecting stimuli
+
+`cfts-inspect` shows what a paradigm would play with the settings saved for it
+(the `.preferences` files the launcher lists), without running the experiment
+or needing any hardware: each stimulus (waveform, envelope, spectrum,
+spectrogram and, where it has a counterpart of opposite polarity, their sum),
+the order they are played in and the intervals between them.
+
+    cfts-inspect                                # choose in the window
+    cfts-inspect abr_io "Gerbil - 4 kHz conventional"
+    cfts-inspect abr_io --list                  # the saved settings
+    cfts-inspect abr_io_click "Gerbil - conventional" --check   # summary only
+
+The paradigm is set up with its own plugins on null hardware, up to the point
+where it queues its stimuli. Every output has a flat calibration (`--spl`, in
+dB SPL at 1 Vrms) in place of the in-ear or speaker calibration, and every
+trial is assumed to be accepted. Paradigms that queue their stimuli (ABR, EFR,
+BIC, crosstalk, MEMR and the MOC elicitor) can be inspected; the DPOAE
+paradigms cannot yet. See `cfts/inspector/session.py` for details.
+
 ## Installing
 
 Install your preferred Python distribution. For use with National Instruments hardware:

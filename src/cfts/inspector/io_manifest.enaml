@@ -1,0 +1,86 @@
+'''
+Hardware for the stimulus inspector: every channel the cfts paradigms look
+for, on psiexperiment's `NullEngine`, so a paradigm can be set up without any
+hardware attached. The engines are never configured or started.
+
+The channel names follow cftscal's conventions (see
+`cftscal.io.dummy_fireface`, which declares the same set on a real sound
+card): `starship_<ID>_{primary,secondary,microphone}`, `speaker_<N>`, and
+the input amplifier `eeg`, plus the turntable's counter input (cfts's
+`TurntableManifest`). The sampling rate is set by
+`cfts.inspector.session` once the paradigm is loaded.
+'''
+from enaml.workbench.api import Extension, PluginManifest
+
+from psi.controller.api import HardwareAIChannel, HardwareAOChannel
+from psi.controller.channel import HardwareCIChannel
+from psi.controller.engines.null import NullEngine
+
+
+#: Placeholder until `cfts.inspector.session` sets the rate requested.
+FS = 100e3
+
+
+enamldef Output(HardwareAOChannel):
+    fs = FS
+
+
+enamldef Input(HardwareAIChannel):
+    fs = FS
+
+
+enamldef IOManifest(PluginManifest): manifest:
+
+    id = 'cfts_inspector_io'
+
+    Extension:
+        id = 'cfts_inspector_io'
+        point = 'psi.controller.io'
+
+        NullEngine:
+            name = 'inspector'
+            master_clock = True
+
+            Output:
+                name = 'starship_A_primary'
+                label = 'Starship A primary'
+                supported_devices = ['starship']
+            Output:
+                name = 'starship_A_secondary'
+                label = 'Starship A secondary'
+                supported_devices = ['starship']
+            Output:
+                name = 'starship_B_primary'
+                label = 'Starship B primary'
+                supported_devices = ['starship']
+            Output:
+                name = 'starship_B_secondary'
+                label = 'Starship B secondary'
+                supported_devices = ['starship']
+            Input:
+                name = 'starship_A_microphone'
+                label = 'Starship A microphone'
+                supported_devices = ['starship']
+            Input:
+                name = 'starship_B_microphone'
+                label = 'Starship B microphone'
+                supported_devices = ['starship']
+            Output:
+                name = 'speaker_1'
+                label = 'Speaker 1'
+                supported_devices = ['speaker']
+            Output:
+                name = 'speaker_2'
+                label = 'Speaker 2'
+                supported_devices = ['speaker']
+            Input:
+                name = 'eeg'
+                label = 'EEG'
+                supported_devices = ['input_amplifier']
+            Input:
+                name = 'temperature'
+                label = 'Temperature'
+            HardwareCIChannel:
+                name = 'turntable_angle'
+                label = 'Turntable angle'
+                fs = FS

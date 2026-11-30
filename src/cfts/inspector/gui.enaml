@@ -1,0 +1,283 @@
+'''
+Window of the stimulus inspector. See `cfts.inspector.main`.
+'''
+from atom.api import List, Typed, Value, set_default
+from enaml.core.api import d_
+from enaml.layout.api import hbox, spacer, vbox
+from enaml.stdlib.fields import FloatField
+from enaml.widgets.api import (
+    Container, Field, GroupBox, Label, MainWindow, Notebook, ObjectCombo, Page,
+    PushButton, RawWidget, Splitter, SplitItem,
+)
+
+import numpy as np
+import pyqtgraph as pg
+
+from psi.core.enaml.api import DataFrameTable
+
+from . import analysis
+from .model import InspectorModel
+
+
+pg.setConfigOptions(antialias=True)
+
+WAVEFORM_PEN = pg.mkPen('k', width=1)
+ENVELOPE_PEN = pg.mkPen((230, 120, 20), width=1)
+RESIDUAL_PEN = pg.mkPen((200, 30, 30), width=1)
+ONSET_PEN = pg.mkPen((30, 100, 200), width=1)
+
+#: Range of levels shown in the spectrum, below its peak (dB).
+SPECTRUM_RANGE = 100
+
+
+def format_value(value):
+    if isinstance(value, (float, np.floating)):
+        return f'{value:.4g}'
+    return str(value)
+
+
+def column_formats(table):
+    if table is None:
+        return {}
+    return {c: {'to_string': format_value} for c in table.columns}
+
+
+def preferences_label(path):
+    return 'Paradigm defaults' if path is None else path.stem
+
+
+class PlotWidget(RawWidget):
+    '''
+    A pyqtgraph layout. Subclasses add their plots in `make_plots` and draw
+    in `redraw`.
+    '''
+    hug_width = set_default('ignore')
+    hug_height = set_default('ignore')
+
+    model = d_(Typed(InspectorModel))
+    graphics = Typed(pg.GraphicsLayoutWidget)
+
+    def create_widget(self, parent):
+        self.graphics = pg.GraphicsLayoutWidget(parent)
+        self.graphics.setBackground('w')
+        self.make_plots()
+        self.redraw()
+        return self.graphics
+
+    def add_plot(self, row, x_label, y_label):
+        plot = self.graphics.addPlot(row=row, col=0)
+        plot.setLabel('bottom', x_label)
+        plot.setLabel('left', y_label)
+        plot.showGrid(x=True, y=True, alpha=0.3)
+        return plot
+
+
+class StimulusPlots(PlotWidget):
+    '''
+    The selected stimulus: waveform with its envelope (and its sum with the
+    stimulus of opposite polarity), spectrum and spectrogram.
+    '''
+    time = Value()
+    wave = Value()
+    env = Value()
+    residual = Value()
+    freq = Value()
+    psd = Value()
+    tf = Value()
+    image = Value()
+
+    def make_plots(self):
+        self.time = self.add_plot(0, 'Time (ms)', 'Signal (V)')
+        self.time.addLegend(offset=(-10, 10))
+        self.wave = self.time.plot(pen=WAVEFORM_PEN, name='waveform')
+        self.env = self.time.plot(pen=ENVELOPE_PEN, name='envelope')
+        self.residual = self.time.plot(pen=RESIDUAL_PEN,
+                                       name='sum with opposite polarity')
+        self.freq = self.add_plot(1, 'Frequency (Hz)', 'Level (dB)')
+        self.psd = self.freq.plot(pen=WAVEFORM_PEN)
+        self.tf = self.add_plot(2, 'Time (ms)', 'Frequency (Hz)')
+        self.image = pg.ImageItem()
+        self.image.setColorMap(pg.colormap.get('viridis'))
+        self.tf.addItem(self.image)
+        self.model.observe('waveform', self.redraw)
+        self.model.observe('opposite', self.redraw)
+
+    def redraw(self, event=None):
+        w = self.model.waveform
+        sequence = self.model.sequence
+        if w is None or sequence is None:
+            return
+        fs = sequence.fs
+        t = np.arange(len(w)) / fs * 1e3
+        self.wave.setData(t, w)
+        self.env.setData(t, analysis.envelope(w))
+        opposite = self.model.opposite
+        if opposite is not None and len(opposite) == len(w):
+            self.residual.setData(t, w + opposite)
+        else:
+            self.residual.setData([], [])
+
+        level = analysis.spectrum(w, fs, sequence.calibration)
+        level = level[np.isfinite(level.values)]
+        self.psd.setData(level.index.values, level.values)
+        if len(level):
+            self.freq.setYRange(level.max() - SPECTRUM_RANGE, level.max() + 5)
+        self.freq.setLabel('left', f'Level (dB {sequence.calibration.reference or "re 1 Vrms"})')
+
+        result = analysis.spectrogram(w, fs)
+        if result is None:
+            self.image.clear()
+            return
+        st, sf, power = result
+        self.image.setImage(power.T, levels=(-80, 0))
+        # Pixel edges rather than centers are close enough here.
+        self.image.setRect(st[0] * 1e3, sf[0], (st[-1] - st[0]) * 1e3 or 1,
+                           sf[-1] - sf[0])
+
+
+class SequencePlot(PlotWidget):
+    '''
+    An excerpt of what the output plays, with the start of each trial marked.
+    '''
+    plot = Value()
+    curve = Value()
+    markers = List()
+
+    def make_plots(self):
+        self.plot = self.add_plot(0, 'Time (s)', 'Signal (V)')
+        self.curve = self.plot.plot(pen=WAVEFORM_PEN)
+        self.markers = []
+        for name in ('sequence', 'stream_start', 'stream_duration'):
+            self.model.observe(name, self.redraw)
+
+    def redraw(self, event=None):
+        for marker in self.markers:
+            self.plot.removeItem(marker)
+        self.markers = []
+        if self.model.sequence is None:
+            self.curve.setData([], [])
+            return
+        stream = self.model.stream()
+        fs = self.model.sequence.fs
+        t = self.model.stream_start + np.arange(len(stream)) / fs
+        self.curve.setData(t, stream)
+        for t0 in self.model.onsets()['t0']:
+            marker = pg.InfiniteLine(t0, pen=ONSET_PEN)
+            self.plot.addItem(marker)
+            self.markers.append(marker)
+
+
+enamldef InspectorWindow(MainWindow): window:
+
+    attr model: InspectorModel
+    title = 'CFTS stimulus inspector'
+    initial_size = (1400, 900)
+
+    closed :: window.model.close()
+
+    Container:
+        constraints = [
+            vbox(
+                hbox(paradigm_label, paradigm, preferences_label_, preferences,
+                     fs_label, fs, spl_label, spl, load, spacer),
+                hbox(output_label, output, status, spacer),
+                error,
+                splitter,
+            ),
+        ]
+
+        Label: paradigm_label:
+            text = 'Paradigm'
+        ObjectCombo: paradigm:
+            items = sorted(window.model.paradigms)
+            to_string = lambda name: f'{window.model.paradigms[name]} ({name})'
+            selected := window.model.paradigm
+        Label: preferences_label_:
+            text = 'Settings'
+        ObjectCombo: preferences:
+            items << window.model.preferences_choices
+            to_string = preferences_label
+            selected := window.model.preferences
+        Label: fs_label:
+            text = 'Sampling rate (Hz)'
+        FloatField: fs:
+            value := window.model.fs
+        Label: spl_label:
+            text = 'Output sensitivity (dB SPL at 1 Vrms)'
+        FloatField: spl:
+            value := window.model.spl
+        PushButton: load:
+            text = 'Load'
+            clicked :: window.model.load()
+
+        Label: output_label:
+            text = 'Output'
+        ObjectCombo: output:
+            items << list(window.model.session.sequences) if window.model.session else []
+            selected := window.model.output
+        Label: status:
+            text << window.model.status
+        Label: error:
+            text << window.model.error
+            visible << bool(window.model.error)
+            foreground = 'red'
+
+        Splitter: splitter:
+            SplitItem:
+                stretch = 2
+                Container:
+                    padding = 0
+                    Label:
+                        text = 'Stimuli (settings that differ between them)'
+                    DataFrameTable: conditions:
+                        data << window.model.conditions
+                        column_info << column_formats(window.model.conditions)
+                        select_behavior = 'rows'
+                        select_mode = 'single'
+                        selection_changed ::
+                            rows = self.get_selected_row_coords()
+                            if rows:
+                                window.model.key = window.model.conditions.index[rows[0]]
+                    Label:
+                        text = 'Settings shared by every stimulus'
+                    DataFrameTable: constants:
+                        data << window.model.constants
+                        show_row_labels = False
+            SplitItem:
+                stretch = 3
+                Container:
+                    padding = 0
+                    Notebook:
+                        tab_style = 'document'
+                        Page:
+                            title = 'Stimulus'
+                            closable = False
+                            Container:
+                                StimulusPlots:
+                                    model = window.model
+                        Page:
+                            title = 'Sequence'
+                            closable = False
+                            Container:
+                                constraints = [
+                                    vbox(hbox(start_label, start, dur_label,
+                                              duration, spacer),
+                                         sequence_plot),
+                                ]
+                                Label: start_label:
+                                    text = 'Start (s)'
+                                FloatField: start:
+                                    value := window.model.stream_start
+                                Label: dur_label:
+                                    text = 'Duration (s)'
+                                FloatField: duration:
+                                    value := window.model.stream_duration
+                                SequencePlot: sequence_plot:
+                                    model = window.model
+                        Page:
+                            title = 'Trials'
+                            closable = False
+                            Container:
+                                DataFrameTable:
+                                    data << window.model.trials
+                                    column_info << column_formats(window.model.trials)
