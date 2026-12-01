@@ -1,0 +1,439 @@
+'''
+Continuous speech (or other long wav or FLAC files) for temporal response
+function (TRF) analysis of the EEG.
+
+The sound files in a playlist (see `trf_util`) play back to back, separated by
+silence, while the EEG is recorded continuously at the full sampling rate.
+The output and the EEG run off the same sample clock, so the onset of each
+trial is known to the sample without triggers. Each trial is written to a
+BIDS events file (`trf_events.tsv`, with `trf_events.json` describing the
+columns) as it starts, and everything needed to regenerate the run (settings,
+seed, trial order and the sound files' SHA-256) is saved to `trf_plan.json`
+before the first trial.
+
+The sound files must be resampled to the output's sampling rate ahead of time
+with the ``psiaudio-prepare-wavs`` command (see `psiaudio.wav_cache`); the
+experiment will not start otherwise and says what to run. This keeps the
+start fast for long files.
+
+Trials cannot be paused: a paused trial would play again from the start.
+'''
+import logging
+log = logging.getLogger(__name__)
+
+from collections import deque
+import json
+import secrets
+
+from atom.api import Event, Float, Int, Typed, Value
+from enaml.application import deferred_call
+from enaml.core.api import d_
+from enaml.widgets.api import Label
+from enaml.workbench.api import Extension
+from enaml.workbench.core.api import Command
+
+from psiaudio import wav_cache
+from psiaudio.queue import FIFOSignalQueue
+from psiaudio.stim import PreparedWavFileFactory
+
+from psi.context.api import (BoolParameter, ContextGroup, ContextRow,
+                             EnumParameter, FileParameter, LevelParameter,
+                             Parameter)
+from psi.controller.api import CALIBRATION_START_WEIGHT, DEFAULT_WEIGHT
+from psi.controller.api import (ContinuousInput, ControllerManifest,
+                                ExperimentAction, ExperimentEvent,
+                                QueuedEpochOutput)
+from psi.data.sinks.api import BinaryStore, SimpleCounter, TableStore
+from psi.experiment.api import StatusItem
+
+from .trf_util import (EVENTS_SIDECAR, TrialTracker, event_row,
+                       expand_trials, load_playlist, plan, reference_rms,
+                       trial_gaps)
+
+
+EXPERIMENT = 'trf'
+
+
+class TRFTrialLog(ContinuousInput):
+    '''
+    Follows the EEG to write each trial to `event_store` once it starts
+    playing, and fires `complete` once the last trial and the silence after
+    it have been recorded (see `trf_util.TrialTracker`).
+    '''
+    event_store = d_(Value())
+    counter = d_(Value())
+
+    #: Set when the experiment is configured.
+    n_trials = Int()
+    tail = Float()
+
+    #: What `save_trf_plan` saves (see `trf_util.plan`), set when the
+    #: experiment is configured.
+    run_plan = Value()
+
+    complete = d_(Event(), writable=False)
+
+    _added = Typed(deque, ())
+
+    def subscribe_to_queue(self, queue):
+        queue.connect(self._added.append, 'added')
+
+    def configure_callback(self):
+        cb = super().configure_callback()
+
+        def trial_cb(info):
+            self.event_store.process_table(event_row(info, self.fs))
+            deferred_call(lambda: setattr(self.counter, 'current_n',
+                                          self.counter.current_n + 1))
+
+        def complete_cb():
+            self.complete = True
+
+        tracker = TrialTracker(self.fs, self.n_trials, self.tail, trial_cb,
+                               complete_cb)
+        # Trials the queue has announced (possibly before this is called).
+        tracker.pending = self._added
+
+        def send(data):
+            tracker.send(data)
+            cb(data)
+
+        return send
+
+
+def configure_trf(event):
+    context = event.workbench.get_plugin('psi.context')
+    controller = event.workbench.get_plugin('psi.controller')
+    data = event.workbench.get_plugin('psi.data')
+
+    playlist_file = context.get_value('trf_playlist')
+    if not playlist_file:
+        raise ValueError('Select a playlist')
+    level = context.get_value('trf_level')
+    normalization = context.get_value('trf_normalization')
+    scope = context.get_value('trf_normalization_scope')
+    alternate_polarity = context.get_value('trf_alternate_polarity')
+    shuffle = context.get_value('trf_shuffle')
+    seed = int(context.get_value('trf_seed'))
+    trial_gap = context.get_value('trf_trial_gap')
+    block_break = context.get_value('trf_block_break')
+    lead_in = context.get_value('trf_lead_in')
+    preload = context.get_value('trf_preload')
+    if seed == 0:
+        seed = secrets.randbits(32)
+    if min(trial_gap, block_break, lead_in) < 0:
+        raise ValueError('Silent intervals cannot be negative')
+
+    output = controller.get_output('target')
+    trial_log = controller.get_input('trf_trial_log')
+    fs = output.fs
+
+    playlist = load_playlist(playlist_file)
+    paths = list(dict.fromkeys(playlist['path']))
+
+    # Check every file before loading any, so one error lists them all.
+    infos, unprepared = {}, []
+    for path in paths:
+        try:
+            infos[path] = wav_cache.load_prepared_info(path, fs)
+        except wav_cache.WavCacheError as e:
+            log.error(str(e))
+            unprepared.append(path)
+    if unprepared:
+        files = ', '.join(p.name for p in unprepared)
+        raise wav_cache.WavCacheError(
+            f'Not prepared for the output sampling rate ({fs} Hz), or changed '
+            f'since they were: {files}. Run: '
+            f'{wav_cache.prepare_command(playlist_file, fs)}')
+
+    references = reference_rms(infos, normalization, scope)
+    # One factory per file; the queue's copies of it share its samples.
+    factories = {
+        path: PreparedWavFileFactory(
+            fs, path, level, output.calibration, normalization,
+            references[path], preload=preload)
+        for path in paths
+    }
+
+    trials = expand_trials(playlist, alternate_polarity, shuffle, seed)
+    gaps = trial_gaps(trials, trial_gap, block_break)
+
+    output.queue = FIFOSignalQueue()
+    max_amplitude = 0
+    for trial, gap in zip(trials, gaps):
+        factory = factories[trial['path']].with_polarity(trial['polarity'])
+        info = infos[trial['path']]
+        metadata = {
+            **trial,
+            'path': str(trial['path']),
+            'stim_sha256': info['source']['sha256'],
+            'level': level,
+            'scale_factor': factory.scale_factor,
+            'wav_fs': info['wav_fs'],
+            'output_fs': fs,
+        }
+        output.add_factory(factory, 1, gap, metadata)
+        max_amplitude = max(max_amplitude, factory.max_amplitude())
+    sf = max_amplitude * 1.01
+    output.channel.expected_range = (-sf, sf)
+
+    trial_log.n_trials = len(trials)
+    trial_log.tail = trial_gap
+
+    total = lead_in + sum(f.get_duration() for f in
+                          (factories[t['path']] for t in trials)) + sum(gaps)
+    log.info('Playing %d trials of %d stimuli in %.1f min', len(trials),
+             len(paths), total / 60)
+
+    counter = data.find_sink('trf_counter')
+    deferred_call(setattr, counter, 'requested_n', len(trials))
+
+    settings = {
+        'level': level,
+        'level_unit': output.level_unit,
+        'normalization': normalization,
+        'normalization_scope': scope,
+        'reference_rms': {str(p): r for p, r in references.items()},
+        'alternate_polarity': alternate_polarity,
+        'shuffle': shuffle,
+        'seed': seed,
+        'lead_in': lead_in,
+        'trial_gap': trial_gap,
+        'block_break': block_break,
+        'preload': preload,
+        'output_fs': fs,
+        'eeg_fs': trial_log.fs,
+        # Onsets are when the first sample is written to the output; the
+        # sound reaches the speaker this much later.
+        'output_filter_delay': output.channel.filter_delay,
+        'expected_duration': total,
+    }
+    trial_log.run_plan = plan(playlist_file, settings, trials, infos)
+
+
+def save_trf_plan(event):
+    '''
+    Save the plan of the run and the description of the events file's
+    columns. Runs once the data folder has been set (after
+    `configure_trf`, which runs before the folder is set).
+    '''
+    controller = event.workbench.get_plugin('psi.controller')
+    data = event.workbench.get_plugin('psi.data')
+    trial_log = controller.get_input('trf_trial_log')
+    (data.base_path / 'trf_plan.json').write_text(
+        json.dumps(trial_log.run_plan, indent=2))
+    (data.base_path / 'trf_events.json').write_text(
+        json.dumps(EVENTS_SIDECAR, indent=2))
+
+
+enamldef TRFManifest(ControllerManifest): manifest:
+
+    Extension:
+        id = EXPERIMENT + '.io'
+        point = 'psi.controller.io'
+
+        QueuedEpochOutput: output:
+            name = 'target'
+            label = 'Stimulus'
+            target_name = 'system_output'
+            auto_decrement = True
+            configurable = False
+            pausable = False
+            queue ::
+                trial_log.subscribe_to_queue(self.queue)
+
+        TRFTrialLog: trial_log:
+            name = 'trf_trial_log'
+            source_name = 'eeg'
+            force_active = True
+            event_store = event_store
+            counter = counter
+            complete ::
+                controller = workbench.get_plugin('psi.controller')
+                deferred_call(controller.invoke_actions, 'trf_complete')
+
+    Extension:
+        id = EXPERIMENT + '.items'
+        point = 'psi.context.items'
+
+        ContextGroup:
+            name = 'trf'
+            label = 'TRF stimuli'
+
+        ContextGroup:
+            name = 'acquisition'
+            label = 'Acquisition'
+
+        ContextGroup:
+            name = 'hardware_settings'
+            label = 'Hardware'
+
+        FileParameter:
+            name = 'trf_playlist'
+            label = 'Playlist'
+            file_mode = 'existing_file'
+            name_filters = ['Playlists (*.csv)']
+            scope = 'experiment'
+            group_name = 'trf'
+
+        LevelParameter:
+            name = 'trf_level'
+            level_unit = 'dB SPL'
+            default = 60
+            scope = 'experiment'
+            group_name = 'trf'
+
+        ContextRow:
+            name = 'trf_normalization_row'
+            fmt = ['Set the', normalization, 'of', scope, 'to the level']
+            group_name = 'trf'
+
+            EnumParameter: normalization:
+                name = 'trf_normalization'
+                label = 'normalization'
+                default = 'RMS (active only)'
+                choices = {
+                    'RMS (whole file)': "'rms'",
+                    'RMS (active only)': "'rms_active'",
+                    'peak': "'pe'",
+                }
+                scope = 'experiment'
+
+            EnumParameter: scope:
+                name = 'trf_normalization_scope'
+                label = 'normalization scope'
+                default = 'each file'
+                choices = {
+                    'each file': "'file'",
+                    'the corpus': "'corpus'",
+                }
+                scope = 'experiment'
+
+        BoolParameter:
+            name = 'trf_alternate_polarity'
+            label = 'Alternate polarity'
+            default = False
+            scope = 'experiment'
+            group_name = 'trf'
+
+        ContextRow:
+            name = 'trf_order_row'
+            fmt = ['Shuffle within blocks?', shuffle, 'with seed', seed,
+                   '(0 for a new one)']
+            group_name = 'trf'
+
+            BoolParameter: shuffle:
+                name = 'trf_shuffle'
+                label = 'shuffle'
+                default = True
+                scope = 'experiment'
+
+            Parameter: seed:
+                name = 'trf_seed'
+                label = 'seed'
+                dtype = 'int64'
+                default = 0
+                scope = 'experiment'
+
+        ContextRow:
+            name = 'trf_silence_row'
+            fmt = ['Silence (s): before first', lead_in, 'between trials',
+                   trial_gap, 'between blocks', block_break]
+            group_name = 'trf'
+
+            Parameter: lead_in:
+                name = 'trf_lead_in'
+                label = 'lead-in (s)'
+                default = 2
+                scope = 'experiment'
+
+            Parameter: trial_gap:
+                name = 'trf_trial_gap'
+                label = 'gap between trials (s)'
+                default = 2
+                scope = 'experiment'
+
+            Parameter: block_break:
+                name = 'trf_block_break'
+                label = 'break between blocks (s)'
+                default = 30
+                scope = 'experiment'
+
+        BoolParameter:
+            name = 'trf_preload'
+            label = 'Load stimuli into memory before starting'
+            default = True
+            scope = 'experiment'
+            group_name = 'trf'
+
+    Extension:
+        id = EXPERIMENT + '.commands'
+        point = 'enaml.workbench.core.commands'
+
+        Command:
+            id = 'psi.controller.configure_experiment'
+            handler = configure_trf
+
+        Command:
+            id = EXPERIMENT + '.save_plan'
+            handler = save_trf_plan
+
+    Extension:
+        id = EXPERIMENT + '.actions'
+        point = 'psi.controller.actions'
+
+        ExperimentAction:
+            event = 'experiment_initialize'
+            command = 'psi.context.initialize'
+            kwargs = {'selector': None, 'cycles': 1}
+
+        ExperimentAction:
+            event = 'experiment_prepare'
+            command = 'psi.controller.configure_experiment'
+            weight = CALIBRATION_START_WEIGHT + 1
+
+        ExperimentAction:
+            # After the data folder is set (`psi.data.set_base_path`, at the
+            # default weight) and before the engines start.
+            event = 'experiment_prepare'
+            command = EXPERIMENT + '.save_plan'
+            weight = DEFAULT_WEIGHT + 1
+
+        ExperimentAction:
+            event = 'engines_configured'
+            command = 'target.start'
+            kwargs = {'delay': 'trf_lead_in'}
+
+        ExperimentEvent:
+            name = 'trf_complete'
+
+        ExperimentAction:
+            event = 'trf_complete'
+            command = 'psi.controller.stop'
+
+    Extension:
+        id = EXPERIMENT + '.data'
+        point = 'psi.data.sinks'
+
+        BinaryStore:
+            name = 'trf_eeg_store'
+            continuous_inputs = ['eeg']
+
+        TableStore: event_store:
+            name = 'trf_events'
+            separator = '\t'
+            extension = '.tsv'
+            na_rep = 'n/a'
+
+        SimpleCounter: counter:
+            name = 'trf_counter'
+            label = 'Trials played'
+
+    Extension:
+        id = EXPERIMENT + '.status'
+        point = 'psi.experiment.status'
+
+        StatusItem:
+            label = 'Trials played'
+            Label:
+                text << f'{counter.current_n} of {counter.requested_n}'

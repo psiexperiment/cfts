@@ -1,0 +1,415 @@
+'''
+Playlist, trial order and event log for the temporal response function (TRF)
+paradigm.
+
+Kept free of psi so it can be tested on its own; `trf.enaml` wires it into
+the paradigm.
+
+Playlist
+--------
+A CSV file with one row per stimulus (wav or FLAC file) and the columns:
+
+filename (required)
+    Wav or FLAC file, relative to the playlist's folder unless absolute.
+block (default 1)
+    Blocks play in the order they first appear in the playlist.
+condition (default blank)
+    Label for the stimulus (e.g., 'story', 'noise_ceiling'). Saved as the
+    event's `trial_type`.
+repeats (default 1)
+    Number of times the stimulus plays in its block (e.g., 1 for an hour of
+    speech, 10 for a sentence used to estimate the noise ceiling).
+
+Event log
+---------
+Each trial is written as a row of a BIDS events file (`EVENT_COLUMNS`,
+described by `EVENTS_SIDECAR`) once the EEG has been acquired up to the
+trial's onset (see `TrialTracker`), so the log is complete up to the trial
+playing if the program stops.
+'''
+import logging
+log = logging.getLogger(__name__)
+
+from collections import deque
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from psiaudio import wav_cache
+
+
+PLAYLIST_DEFAULTS = {
+    'block': 1,
+    'condition': '',
+    'repeats': 1,
+}
+
+
+def load_playlist(filename):
+    '''
+    Read and check a playlist (see module docstring).
+
+    Returns
+    -------
+    playlist : DataFrame
+        The playlist with defaults filled in, plus `path`, the resolved path
+        to each wav file, and `stim_id`, a number for each distinct wav file
+        (1, 2, ... in the order they first appear).
+    '''
+    filename = Path(filename)
+    playlist = pd.read_csv(filename, dtype={'filename': str,
+                                            'condition': str})
+    if 'filename' not in playlist:
+        raise ValueError(f'Playlist {filename} has no "filename" column')
+    if playlist.empty:
+        raise ValueError(f'Playlist {filename} is empty')
+    known = set(PLAYLIST_DEFAULTS) | {'filename'}
+    unknown = set(playlist.columns) - known
+    if unknown:
+        raise ValueError(f'Playlist {filename} has unrecognized columns: '
+                         f'{", ".join(sorted(unknown))}')
+    for column, default in PLAYLIST_DEFAULTS.items():
+        if column not in playlist:
+            playlist[column] = default
+        else:
+            playlist[column] = playlist[column].fillna(default)
+    playlist['filename'] = playlist['filename'].str.strip()
+
+    repeats = pd.to_numeric(playlist['repeats'], errors='coerce')
+    if repeats.isna().any() or (repeats < 1).any() or \
+            (repeats != repeats.round()).any():
+        raise ValueError(f'Playlist {filename}: repeats must be whole numbers '
+                         'of at least 1')
+    playlist['repeats'] = repeats.astype(int)
+
+    def resolve(f):
+        f = Path(f)
+        return f if f.is_absolute() else filename.parent / f
+
+    playlist['path'] = playlist['filename'].map(resolve)
+    missing = [str(p) for p in playlist['path'] if not p.exists()]
+    if missing:
+        raise ValueError(f'Playlist {filename}: files not found: '
+                         f'{", ".join(missing)}')
+
+    ids = {p: i + 1 for i, p in enumerate(playlist['path'].unique())}
+    playlist['stim_id'] = playlist['path'].map(ids)
+    return playlist
+
+
+def expand_trials(playlist, alternate_polarity=False, shuffle=True, seed=0):
+    '''
+    Trials in the order they play.
+
+    Blocks play in the order they first appear in the playlist. Within each
+    block, every row's repeats are expanded and, if `shuffle`, the block's
+    trials are shuffled (seeded by `seed`, so the order can be regenerated).
+
+    With `alternate_polarity`, each stimulus's repeats alternate between
+    polarity 1 and -1 (1, -1, 1, ...), and an odd number of repeats is
+    rounded up so both polarities play equally often.
+
+    Returns
+    -------
+    trials : list of dict
+        One per trial, with `trial_index` (0, 1, ... in playing order),
+        `block`, `condition`, `filename` (as in the playlist), `path`,
+        `stim_id`, `repeat` (0, 1, ... for each stimulus within its block) and
+        `polarity`.
+    '''
+    rng = np.random.default_rng(seed)
+    trials = []
+    for block in pd.unique(playlist['block']):
+        block_trials = []
+        for _, row in playlist[playlist['block'] == block].iterrows():
+            n = int(row['repeats'])
+            if alternate_polarity and n % 2:
+                log.warning('Playing %s %d times rather than %d so each '
+                            'polarity plays equally often', row['filename'],
+                            n + 1, n)
+                n += 1
+            for repeat in range(n):
+                polarity = -1 if (alternate_polarity and repeat % 2) else 1
+                block_trials.append({
+                    'block': _python(block),
+                    'condition': row['condition'],
+                    'filename': row['filename'],
+                    'path': row['path'],
+                    'stim_id': int(row['stim_id']),
+                    'repeat': repeat,
+                    'polarity': polarity,
+                })
+        if shuffle:
+            block_trials = [block_trials[i] for i in
+                            rng.permutation(len(block_trials))]
+        trials.extend(block_trials)
+    for i, trial in enumerate(trials):
+        trial['trial_index'] = i
+    return trials
+
+
+def _python(x):
+    # numpy scalars (e.g., from pandas) to Python ones, for JSON.
+    return x.item() if isinstance(x, np.generic) else x
+
+
+def trial_gaps(trials, trial_gap, block_break):
+    '''
+    Silence (s) after each trial: `block_break` before the first trial of a
+    new block, `trial_gap` otherwise (including after the last trial, so the
+    recording ends with silence).
+    '''
+    gaps = []
+    for trial, following in zip(trials, trials[1:] + [None]):
+        if following is not None and following['block'] != trial['block']:
+            gaps.append(block_break)
+        else:
+            gaps.append(trial_gap)
+    return gaps
+
+
+def reference_rms(infos, normalization, scope):
+    '''
+    RMS each file is normalized by.
+
+    Parameters
+    ----------
+    infos : dict
+        Sidecar of each prepared wav file (see `psiaudio.wav_cache`), keyed by
+        path.
+    normalization : {None, 'pe', 'rms', 'rms_active'}
+        See `psiaudio.stim.PreparedWavFileFactory`.
+    scope : {'file', 'corpus'}
+        If 'file', each file is normalized by its own RMS (or peak), so all
+        play at the same level. If 'corpus', all are normalized by the RMS of
+        all the files pooled together, so the corpus plays at the level and
+        the files keep their levels relative to one another.
+
+    Returns
+    -------
+    reference : dict
+        RMS to pass as `reference_rms` for each path (None to use the file's
+        own).
+    '''
+    if scope == 'file':
+        return {p: None for p in infos}
+    if scope != 'corpus':
+        raise ValueError(f'Unrecognized normalization scope: {scope}')
+    if normalization not in ('rms', 'rms_active'):
+        raise ValueError('Normalizing across the corpus requires RMS '
+                         'normalization')
+    rms = wav_cache.pooled_rms(list(infos.values()),
+                               active=normalization == 'rms_active')
+    return {p: rms for p in infos}
+
+
+################################################################################
+# Event log
+################################################################################
+#: Columns of the events file. The first six are defined by BIDS.
+EVENT_COLUMNS = [
+    'onset', 'duration', 'sample', 'trial_type', 'value', 'stim_file',
+    'trial_index', 'block', 'repeat', 'polarity', 'stim_sha256', 'level',
+    'scale_factor', 'wav_fs', 'output_fs', 'eeg_fs',
+]
+
+
+EVENTS_SIDECAR = {
+    'onset': {
+        'Description': 'Time of the first sample of the stimulus, from the '
+        'first sample of the EEG recording. Output and EEG run off the same '
+        'sample clock.',
+        'Units': 's',
+    },
+    'duration': {
+        'Description': 'Duration of the stimulus (not including the silence '
+        'after it).',
+        'Units': 's',
+    },
+    'sample': {
+        'Description': 'Onset as a sample number of the EEG recording '
+        '(0 is the first sample), i.e., round(onset * eeg_fs).',
+    },
+    'trial_type': {
+        'Description': 'Condition from the playlist ("stimulus" if blank).',
+    },
+    'value': {
+        'Description': 'Number of the stimulus (sound file): 1, 2, ... in the '
+        'order the files first appear in the playlist.',
+    },
+    'stim_file': {
+        'Description': 'Wav file, as named in the playlist (relative to the '
+        'playlist folder unless absolute).',
+    },
+    'trial_index': {
+        'Description': 'Number of the trial in playing order, from 0.',
+    },
+    'block': {
+        'Description': 'Block from the playlist.',
+    },
+    'repeat': {
+        'Description': 'Number of the repeat of this stimulus within its '
+        'block, from 0.',
+    },
+    'polarity': {
+        'Description': 'Polarity the stimulus played in.',
+        'Levels': {'1': 'as in the sound file', '-1': 'inverted'},
+    },
+    'stim_sha256': {
+        'Description': 'SHA-256 of the sound file.',
+    },
+    'level': {
+        'Description': 'Level the stimulus played at (see normalization in '
+        'the TRF plan file).',
+        'Units': 'dB SPL',
+    },
+    'scale_factor': {
+        'Description': 'Factor the sound file samples (full scale 1, resampled '
+        'to output_fs) were multiplied by to give the output voltage, '
+        'including polarity.',
+        'Units': 'V',
+    },
+    'wav_fs': {
+        'Description': 'Sampling rate of the sound file (wav or FLAC).',
+        'Units': 'Hz',
+    },
+    'output_fs': {
+        'Description': 'Sampling rate of the output (the sound file was '
+        'resampled to it).',
+        'Units': 'Hz',
+    },
+    'eeg_fs': {
+        'Description': 'Sampling rate of the EEG recording.',
+        'Units': 'Hz',
+    },
+}
+
+
+def event_row(info, eeg_fs):
+    '''
+    Row of the events file for a trial.
+
+    Parameters
+    ----------
+    info : dict
+        The queue's information about the trial (`t0`, `duration` and
+        `metadata`, the trial from `expand_trials` plus `stim_sha256`,
+        `level`, `scale_factor`, `wav_fs` and `output_fs`).
+    eeg_fs : float
+        Sampling rate of the EEG.
+    '''
+    md = info['metadata']
+    return {
+        'onset': info['t0'],
+        'duration': info['duration'],
+        'sample': int(round(info['t0'] * eeg_fs)),
+        'trial_type': md['condition'] or 'stimulus',
+        'value': md['stim_id'],
+        'stim_file': md['filename'],
+        'trial_index': md['trial_index'],
+        'block': md['block'],
+        'repeat': md['repeat'],
+        'polarity': md['polarity'],
+        'stim_sha256': md['stim_sha256'],
+        'level': md['level'],
+        'scale_factor': md['scale_factor'],
+        'wav_fs': md['wav_fs'],
+        'output_fs': md['output_fs'],
+        'eeg_fs': eeg_fs,
+    }
+
+
+class TrialTracker:
+    '''
+    Follows the EEG as it is acquired, to log each trial and tell when the
+    last one is over.
+
+    The queue announces each trial (`add`) when it generates the trial's
+    samples, which can be seconds before they play. A trial is passed to
+    `trial_cb` only once the EEG has been acquired up to its onset (so it
+    has started playing), and `complete_cb` is called once the EEG has been
+    acquired to `tail` past the end of the last of `n_trials` trials.
+
+    `add` may be called from another thread than `send`.
+
+    Parameters
+    ----------
+    fs : float
+        Sampling rate of the EEG.
+    n_trials : int
+        Number of trials queued.
+    tail : float
+        Silence (s) to record after the last trial before `complete_cb`.
+    trial_cb : callable
+        Called with the queue's information about each trial.
+    complete_cb : callable
+        Called (once) when the last trial and its tail have been acquired.
+    '''
+
+    def __init__(self, fs, n_trials, tail, trial_cb, complete_cb):
+        self.fs = fs
+        self.n_trials = n_trials
+        self.tail = tail
+        self.trial_cb = trial_cb
+        self.complete_cb = complete_cb
+        self.pending = deque()
+        self.n_logged = 0
+        self.last_end = None
+        self.complete = False
+
+    def add(self, info):
+        self.pending.append(info)
+
+    def send(self, data):
+        t = (data.s0 + data.shape[-1]) / self.fs
+        while self.pending and self.pending[0]['t0'] < t:
+            info = self.pending.popleft()
+            self.trial_cb(info)
+            self.n_logged += 1
+            self.last_end = info['t0'] + info['duration']
+        if not self.complete and self.n_logged >= self.n_trials and \
+                self.last_end is not None and t >= self.last_end + self.tail:
+            self.complete = True
+            self.complete_cb()
+
+
+def plan(playlist_file, settings, trials, infos):
+    '''
+    Everything needed to regenerate the run, saved before it starts.
+
+    Parameters
+    ----------
+    playlist_file : {str, Path}
+    settings : dict
+        Paradigm settings (level, normalization, seed, ...).
+    trials : list of dict
+        From `expand_trials`.
+    infos : dict
+        Sidecar of each prepared wav file, keyed by path.
+    '''
+    stimuli = {}
+    for t in trials:
+        stimuli.setdefault(t['stim_id'], t)
+    return {
+        'playlist': str(playlist_file),
+        'settings': settings,
+        'stimuli': [
+            {
+                'value': stim_id,
+                'stim_file': t['filename'],
+                'path': str(t['path']),
+                'sha256': infos[t['path']]['source']['sha256'],
+                'wav_fs': infos[t['path']]['wav_fs'],
+                'duration': infos[t['path']]['n_samples']
+                / infos[t['path']]['fs'],
+                # Settings and sums for the active (silence excluded) RMS.
+                'active': infos[t['path']]['active'],
+            }
+            for stim_id, t in sorted(stimuli.items())
+        ],
+        'trials': [
+            {k: (str(v) if k == 'path' else v) for k, v in t.items()}
+            for t in trials
+        ],
+    }

@@ -471,6 +471,32 @@ ParadigmDescription(
 
 
 ParadigmDescription(
+    'trf', 'TRF (continuous speech)', 'ear', [
+        selectable_starship_mixin,
+        eeg_mixin,
+        {'manifest': CFTS_PATH + 'trf.TRFManifest'},
+        temperature_mixin,
+        eeg_view_mixin,
+        eeg_fft_view_mixin,
+    ] + COMMON_PLUGINS,
+    info={'modes': ['either']},
+)
+
+
+ParadigmDescription(
+    'trf_freefield', 'TRF (continuous speech, freefield)', 'ear', [
+        selectable_speaker_mixin,
+        eeg_mixin,
+        {'manifest': CFTS_PATH + 'trf.TRFManifest'},
+        temperature_mixin,
+        eeg_view_mixin,
+        eeg_fft_view_mixin,
+    ] + COMMON_PLUGINS,
+    info={'modes': ['freefield']},
+)
+
+
+ParadigmDescription(
     'inear_speaker_calibration_chirp', 'IEC (chirp)', 'ear', [
         selectable_starship_mixin,
         {
