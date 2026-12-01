@@ -1,7 +1,7 @@
 '''
 Which calibrations the cfts launcher accepts for a starship (from its
-microphone's entry under File > Settings > Input Channels) and a speaker
-(from its entry under Outputs).
+microphone's entry under File > Update Hardware Config > Inputs) and a
+speaker (from its entry under Outputs).
 '''
 import json
 from types import SimpleNamespace
@@ -95,3 +95,47 @@ def test_hardware_config_with_starship_output_loads(monkeypatch, tmp_path):
     assert settings.equipment_calibration('speaker_1', 'Speaker') is None
     speaker_2 = settings.equipment_calibration('speaker_2', 'Speaker')
     assert speaker_2.get_calibration().spl == 120
+
+
+def _fake_manifest(monkeypatch, *channels):
+    import cftscal.util
+    from psi.controller.api import HardwareAIChannel, HardwareAOChannel
+    classes = {'hw_ai': HardwareAIChannel, 'hw_ao': HardwareAOChannel}
+    objs = [classes[t](name=n, label=n, supported_devices=[d])
+            for t, n, d in channels]
+    manifest = SimpleNamespace(traverse=lambda: iter(objs))
+    monkeypatch.setattr(cftscal.util, 'io_manifest', lambda: manifest)
+
+
+def test_config_loads_without_starships(monkeypatch):
+    # Freefield rigs have speakers but no starship.
+    _fake_manifest(monkeypatch, ('hw_ao', 'speaker_1', 'speaker'))
+    settings = Settings()
+    settings.load_config()
+    assert settings.starship_config == {}
+    assert list(settings.speaker_config) == ['speaker_1']
+    # Nor an EEG amplifier (e.g., MEMR and DPOAE only).
+    assert settings.input_amp_config['input_name'] is None
+
+
+def test_config_drops_missing_amplifier(monkeypatch, tmp_path):
+    _fake_manifest(monkeypatch, ('hw_ao', 'speaker_1', 'speaker'),
+                   ('hw_ai', 'eeg', 'input_amplifier'))
+    filename = tmp_path / 'config.json'
+    for saved, expected in (('eeg', 'eeg'), ('old_eeg', None)):
+        filename.write_text(json.dumps(
+            {'input_amp_config': {'input_name': saved}}))
+        settings = Settings()
+        settings.load_config(filename)
+        assert settings.input_amp_config['input_name'] == expected
+
+
+def test_config_loads_without_speakers(monkeypatch):
+    _fake_manifest(monkeypatch,
+                   ('hw_ai', 'starship_A_microphone', 'starship'),
+                   ('hw_ao', 'starship_A_primary', 'starship'),
+                   ('hw_ao', 'starship_A_secondary', 'starship'))
+    settings = Settings()
+    settings.load_config()
+    assert list(settings.starship_config) == ['starship_A']
+    assert settings.speaker_config == {}

@@ -20,7 +20,7 @@ from enaml.stdlib.message_box import critical
 from enaml.widgets.api import (
     Action, ActionGroup, ButtonGroup, CheckBox, Container, Dialog, Feature,
     Field, FileDialogEx, Form, GroupBox, HGroup, Label, MainWindow, Menu,
-    MenuBar, Notebook, ObjectCombo, Page, PushButton, VGroup,
+    MenuBar, Notebook, ObjectCombo, Page, PushButton, ScrollArea, VGroup,
 )
 
 from psi import get_config
@@ -28,7 +28,8 @@ from psi.experiment.api import paradigm_manager
 
 from cftscal.api import (
     list_input_amplifier_connections, list_speaker_connections,
-    list_starship_connections, list_inputs, list_outputs, resolve_io,
+    list_starship_connections, list_inputs, list_outputs, natural_sort_key,
+    resolve_io,
 )
 from cftscal.plugins.settings import (
     MultiTypeSensorReference, SpeakerCalibrationReference,
@@ -49,6 +50,63 @@ LOOPBACK_LABELS = {
 }
 
 
+def sort_channels(channels):
+    '''
+    The `{label: name}` channels as (label, name) pairs in natural order by
+    label, so 'Output 10' comes after 'Output 9'.
+    '''
+    return sorted(channels.items(), key=lambda x: natural_sort_key(x[0]))
+
+
+def filter_channels(channels, text):
+    '''
+    The `{label: name}` channels whose label or name contains `text`,
+    ignoring case, in natural order by label. All of them if `text` is
+    blank.
+    '''
+    text = text.strip().casefold()
+    return {l: n for l, n in sort_channels(channels)
+            if text in l.casefold() or text in n.casefold()}
+
+
+def select_enabled(channels, disabled):
+    '''
+    The `{label: name}` channels whose name is not in `disabled` (see
+    `Settings.disabled_channels`), in natural order by label. `disabled` is
+    passed in, not read off the settings, so that an Enaml `<<` binding that
+    reads `settings.disabled_channels` itself re-evaluates when it changes
+    (the binding tracer doesn't see reads inside called functions -- see
+    `Settings._calibration_tick`).
+    '''
+    return {l: n for l, n in sort_channels(channels) if n not in disabled}
+
+
+def _sort_equipment(config):
+    return dict(sorted(
+        config.items(), key=lambda x: natural_sort_key(x[1].get('label', x[0]))
+    ))
+
+
+def enabled_starships(starship_config, disabled):
+    '''
+    The starships in `starship_config` that are enabled, in natural order by
+    label. A starship is switched on and off with its microphone
+    (`<key>_microphone`), the same input channel that holds its calibration
+    (see `Settings.equipment_calibration()`).
+    '''
+    return _sort_equipment({k: v for k, v in starship_config.items()
+                            if f'{k}_microphone' not in disabled})
+
+
+def enabled_speakers(speaker_config, disabled):
+    '''
+    The speakers in `speaker_config` that are enabled, in natural order by
+    label. A speaker's key is its own output channel name.
+    '''
+    return _sort_equipment({k: v for k, v in speaker_config.items()
+                            if k not in disabled})
+
+
 from psi.launcher.api import (
     load_experiments,
     AddRemoveCombo,
@@ -67,8 +125,8 @@ class MonitorChannelSettings(Atom):
     running the same paradigm (e.g. two `abr_io` rows) can record different
     channels -- see `Experiment.monitor_input_config`. Which calibration
     applies to the channel is NOT part of this -- that's global, configured
-    once via File > Settings (see `Settings.monitor_input_sensors`), not per
-    row.
+    once via File > Update Hardware Config (see
+    `Settings.monitor_input_sensors`), not per row.
     '''
     plot_time = Bool(False)
     plot_fft = Bool(False)
@@ -205,8 +263,8 @@ class Settings(LauncherSettings):
         return sensor
 
     #: Global (not per-paradigm) calibration/gain for each monitorable input
-    #: channel -- configured once via File > Settings. Maps channel name ->
-    #: a MultiTypeSensorReference. Populated lazily -- see
+    #: channel -- configured once via File > Update Hardware Config. Maps
+    #: channel name -> a MultiTypeSensorReference. Populated lazily -- see
     #: monitor_input_sensor_for(). Persisted to a shared hardware config
     #: file, not the experiment config -- see save_hardware_config()/
     #: load_hardware_config().
@@ -220,8 +278,8 @@ class Settings(LauncherSettings):
         return self.monitor_input_sensors[channel_name]
 
     #: Global calibration for each configurable output (hw_ao) channel --
-    #: configured once via File > Settings > Outputs. Maps output channel
-    #: name -> a SpeakerCalibrationReference. Populated lazily -- see
+    #: configured once via File > Update Hardware Config > Outputs. Maps
+    #: output channel name -> a SpeakerCalibrationReference. Populated lazily -- see
     #: output_sensor_for(). Does NOT cover a starship's own primary/
     #: secondary channels -- those aren't independently configured (see
     #: equipment_calibration()). Persisted to a shared hardware config
@@ -235,6 +293,40 @@ class Settings(LauncherSettings):
                 SpeakerCalibrationReference()
             )
         return self.output_sensors[channel_name]
+
+    #: Names of the input (hw_ai) and output (hw_ao) channels switched off
+    #: under File > Update Hardware Config. A sound card such as the
+    #: Fireface has far more channels than a rig has wired up; a disabled
+    #: channel is hidden from the main window (equipment rows, EEG
+    #: amplifier, each row's monitor inputs) and ignored when an experiment
+    #: is launched. Stored as the disabled ones so a channel is enabled
+    #: until switched off, including every channel of a hardware config
+    #: saved before this existed. Reassigned (never mutated in place) so
+    #: bindings to it update -- see set_channels_enabled(). Persisted in
+    #: the hardware config file.
+    disabled_channels = List(Str())
+
+    def channel_enabled(self, name):
+        return name not in self.disabled_channels
+
+    def set_channels_enabled(self, names, enabled):
+        disabled = set(self.disabled_channels)
+        if enabled:
+            disabled -= set(names)
+        else:
+            disabled |= set(names)
+        if disabled != set(self.disabled_channels):
+            self.disabled_channels = sorted(disabled, key=natural_sort_key)
+
+    def enabled_inputs(self):
+        return select_enabled(list_inputs(raise_error=False),
+                              self.disabled_channels)
+
+    def enabled_starships(self):
+        return enabled_starships(self.starship_config, self.disabled_channels)
+
+    def enabled_speakers(self):
+        return enabled_speakers(self.speaker_config, self.disabled_channels)
 
     def configurable_outputs(self):
         '''
@@ -261,7 +353,7 @@ class Settings(LauncherSettings):
         A starship's calibration (and gain) is one and the same as its own
         probe microphone's -- its two output channels (primary/secondary)
         aren't independently configured -- so 'Starship' resolves via the
-        matching Input Channels entry (`<key>_microphone`). A speaker has
+        matching Inputs entry (`<key>_microphone`). A speaker has
         no built-in microphone, so 'Speaker' resolves directly via the
         Outputs list instead (`<key>` is already the speaker's own output
         channel name).
@@ -381,13 +473,15 @@ class Settings(LauncherSettings):
             and it can't find an output specifically designated for the
             requested ear.
         '''
+        # Disabled equipment is hidden from the main window, so its ear
+        # setting must not count either.
         output_to_use = set()
-        for k, v in self.starship_config.items():
+        for k, v in self.enabled_starships().items():
             if v['ear'] == ear:
                 output_to_use.add(k)
             elif v['ear'] == 'either' and monaural:
                 output_to_use.add(k)
-        for k, v in self.speaker_config.items():
+        for k, v in self.enabled_speakers().items():
             if v['ear'] == ear:
                 output_to_use.add(k)
             elif v['ear'] == 'either' and monaural:
@@ -397,7 +491,7 @@ class Settings(LauncherSettings):
             log.error(output_to_use)
             if ear == 'diotic':
                 raise ValueError('Diotic requires a single output marked '
-                                 '"either" in File > Settings.')
+                                 '"either" in File > Update Hardware Config.')
             raise ValueError(f'Outputs incorrectly configured. Found {len(output_to_use)} for {ear}.')
 
         return next(iter(output_to_use))
@@ -422,31 +516,38 @@ class Settings(LauncherSettings):
         '''
         mode = experiment.mode
         ear = self.ear if experiment.ear == 'selected' else experiment.ear
+        env = {**self.base_env()}
+        # None on a rig without an EEG amplifier (e.g., MEMR and DPOAE
+        # only). A paradigm that records the EEG then reports the missing
+        # CFTSCAL_INPUT_AMPLIFIER itself (see cftscal's InputAmplifier).
+        # Likewise if its channel is disabled in the hardware config.
         amp_input_name = self.input_amp_config['input_name']
-        env = {
-            **self.base_env(),
-            'CFTSCAL_INPUT_AMPLIFIER': amp_input_name,
-            f'CFTSCAL_INPUT_AMPLIFIER_{amp_input_name.upper()}_GAIN': str(self.input_amp_config['gain']),
-            f'CFTSCAL_INPUT_AMPLIFIER_{amp_input_name.upper()}_FREQ_LB': str(self.input_amp_config['freq_lb']),
-            f'CFTSCAL_INPUT_AMPLIFIER_{amp_input_name.upper()}_FREQ_UB': str(self.input_amp_config['freq_ub']),
-        }
-        for k in self.starship_config:
+        if amp_input_name and self.channel_enabled(amp_input_name):
+            prefix = f'CFTSCAL_INPUT_AMPLIFIER_{amp_input_name.upper()}'
+            env.update({
+                'CFTSCAL_INPUT_AMPLIFIER': amp_input_name,
+                f'{prefix}_GAIN': str(self.input_amp_config['gain']),
+                f'{prefix}_FREQ_LB': str(self.input_amp_config['freq_lb']),
+                f'{prefix}_FREQ_UB': str(self.input_amp_config['freq_ub']),
+            })
+        # Disabled equipment needs no calibration (see disabled_channels).
+        for k in self.enabled_starships():
             sensor = self.equipment_calibration(k, 'Starship')
             if sensor is None:
                 raise ValueError(
                     f'No calibration configured for {k} -- select a '
                     f'Starship calibration (or a Nominal sensitivity) for '
-                    f'its microphone channel in File > Settings'
+                    f'its microphone channel in File > Update Hardware Config'
                 )
             env[f'CFTSCAL_STARSHIP_{k.upper()}'] = sensor.get_calibration().to_string()
             env[f'CFTSCAL_STARSHIP_{k.upper()}_GAIN'] = str(sensor.gain)
-        for k in self.speaker_config:
+        for k in self.enabled_speakers():
             sensor = self.equipment_calibration(k, 'Speaker')
             if sensor is None:
                 raise ValueError(
                     f'No calibration configured for {k} -- select a Speaker '
                     f'calibration (or a Nominal sensitivity) under Outputs '
-                    f'in File > Settings'
+                    f'in File > Update Hardware Config'
                 )
             # No _GAIN env var here -- unlike inputs/starships, an output's
             # `initialize_output()` handler (cftscal/paradigms/objects.enaml)
@@ -490,8 +591,11 @@ class Settings(LauncherSettings):
         # Channels row (they're ordinary hw_ai channels) -- see below.
         # This is per-row (experiment.monitor_input_config), not
         # per-paradigm -- see Experiment.monitor_input_config.
+        # A disabled channel is hidden from the row's channel picker, so a
+        # setting saved on it before it was disabled is not acted on.
         active_channels = {
-            n: c for n, c in experiment.monitor_input_config.items() if c.is_active()
+            n: c for n, c in experiment.monitor_input_config.items()
+            if c.is_active() and self.channel_enabled(n)
         }
         if active_channels:
             unconfigured = [
@@ -500,8 +604,8 @@ class Settings(LauncherSettings):
             ]
             if unconfigured:
                 raise ValueError(
-                    f'Select a calibration (File > Settings) for monitored '
-                    f'channel(s): {", ".join(unconfigured)}'
+                    f'Select a calibration (File > Update Hardware Config) '
+                    f'for monitored channel(s): {", ".join(unconfigured)}'
                 )
             env['CFTSCAL_MONITOR_INPUTS'] = ','.join(active_channels)
             for name, config in active_channels.items():
@@ -520,8 +624,8 @@ class Settings(LauncherSettings):
         if self.output_monitor_loopback:
             if not self.output_monitor_wiring:
                 raise ValueError('Select the output the output monitor is '
-                                 'wired to (File > Settings) before using '
-                                 'output monitor loopback.')
+                                 'wired to (File > Update Hardware Config) '
+                                 'before using output monitor loopback.')
             env['CFTSCAL_OUTPUT_MONITOR_LOOPBACK'] = self.output_monitor_loopback
             env['CFTSCAL_OUTPUT_MONITOR_WIRING'] = self.output_monitor_wiring
             args.extend(['--plugin', 'output_monitor_loopback'])
@@ -593,7 +697,8 @@ class Settings(LauncherSettings):
     def save_hardware_config(self, filename):
         '''
         Save the calibration/gain configured for each monitorable input
-        channel and each configurable output channel (File > Settings).
+        channel and each configurable output channel (File > Update
+        Hardware Config), and which channels are enabled.
         This is rig hardware, not experiment configuration -- it belongs in
         its own file, shared across every experiment config for the same
         rig, and loaded alongside one (see load_hardware_config()).
@@ -608,6 +713,7 @@ class Settings(LauncherSettings):
                 for channel, sensor in self.output_sensors.items()
             },
             'output_monitor_wiring': self.output_monitor_wiring,
+            'disabled_channels': list(self.disabled_channels),
         }
         filename = Path(filename)
         filename.write_text(json.dumps(info, indent=2))
@@ -660,6 +766,12 @@ class Settings(LauncherSettings):
             wiring = ''
         self.output_monitor_wiring = wiring
 
+        # A file saved before channels could be disabled has every channel
+        # enabled. Names no longer in the IO manifest are kept: they are
+        # harmless, and survive switching to another manifest and back.
+        self.disabled_channels = sorted(info.pop('disabled_channels', []),
+                                        key=natural_sort_key)
+
         self._bump_calibration_tick(None)
 
     def load_config(self, filename=None):
@@ -687,9 +799,11 @@ class Settings(LauncherSettings):
         # Calibration/gain are NOT stored here -- they're derived from the
         # matching input channel's sensor (see Settings.equipment_calibration()),
         # so only 'ear' (and the always-recomputed 'label') need to persist.
+        # A rig may have starships, speakers or both (some paradigms only
+        # need freefield speakers), so neither list is required here.
         starship_config = info.pop('starship_config', {})
-        starships = list(list_starship_connections().values())
-        starship_map = {name: label for label, name in list_starship_connections().items()}
+        starship_map = {name: label for label, name in list_starship_connections(raise_error=False).items()}
+        starships = list(starship_map)
         for starship in starships:
             if starship not in starship_config:
                 starship_config[starship] = {'ear': 'not used', 'label': starship_map[starship]}
@@ -707,8 +821,8 @@ class Settings(LauncherSettings):
 
         # Update the speaker config list to reflect current speaker connections
         speaker_config = info.pop('speaker_config', {})
-        speakers = list(list_speaker_connections().values())
-        speaker_map = {name: label for label, name in list_speaker_connections().items()}
+        speaker_map = {name: label for label, name in list_speaker_connections(raise_error=False).items()}
+        speakers = list(speaker_map)
         for speaker in speakers:
             if speaker not in speaker_config:
                 speaker_config[speaker] = {'ear': 'not used', 'label': speaker_map[speaker]}
@@ -733,7 +847,10 @@ class Settings(LauncherSettings):
         info.pop('show_output_monitor', None)
 
         input_amp_config = info.pop('input_amp_config', {})
-        if 'input_name' not in input_amp_config:
+        # Drop a saved amplifier that is no longer in the IO manifest (or a
+        # rig that has none).
+        amplifiers = list_input_amplifier_connections(raise_error=False).values()
+        if input_amp_config.get('input_name') not in amplifiers:
             input_amp_config['input_name'] = None
         if 'gain' not in input_amp_config:
             input_amp_config['gain'] = 50e3
@@ -901,126 +1018,232 @@ enamldef MonitorInputsView(Container): view:
     global, shared across every row (see File > Update Hardware Config /
     `SettingsDialog`), since it doesn't make sense for the same physical
     channel to have a different calibration depending on which row happens
-    to be monitoring it.
+    to be monitoring it. Only the channels enabled there are listed.
+
+    The list scrolls, so dozens of enabled inputs don't run the popup off
+    the screen. The popup sizes itself to its contents, so the scroll area
+    hugs its size hint, which Qt takes from the list but caps at about 24
+    lines (see enaml's QCustomScrollArea.sizeHint): a short list shows in
+    full, a long one scrolls.
     '''
     attr experiment
+    attr settings
     attr channel_config << experiment.monitor_input_config_for_channels()
 
     padding = 0
 
-    Form:
-        padding = 0
-        Looper:
-            iterable << sorted(list_inputs().items())
-            Label:
-                text = loop_item[0]
-            HGroup:
-                padding = 0
-                CheckBox:
-                    text = 'Time'
-                    checked := channel_config[loop_item[1]].plot_time
-                CheckBox:
-                    text = 'PSD'
-                    checked := channel_config[loop_item[1]].plot_fft
-                CheckBox:
-                    text = 'Save'
-                    checked := channel_config[loop_item[1]].save
+    ScrollArea:
+        hug_width = 'strong'
+        hug_height = 'strong'
+        Form:
+            # Room on the right for the vertical scroll bar, which the size
+            # hint leaves out (it only appears when the list is long), so it
+            # doesn't cover the Save checkbox.
+            padding = (0, 20, 0, 0)
+            Looper:
+                iterable << list(select_enabled(
+                    list_inputs(), settings.disabled_channels).items())
+                Label:
+                    text = loop_item[0]
+                HGroup:
+                    padding = 0
+                    CheckBox:
+                        text = 'Time'
+                        checked := channel_config[loop_item[1]].plot_time
+                    CheckBox:
+                        text = 'PSD'
+                        checked := channel_config[loop_item[1]].plot_fft
+                    CheckBox:
+                        text = 'Save'
+                        checked := channel_config[loop_item[1]].save
+
+
+enamldef ChannelList(Container): view:
+    '''
+    One row per channel: a checkbox, labelled with the channel, that enables
+    it (see `Settings.disabled_channels`), and the channel's calibration
+    (greyed out while it is disabled). Goes inside a ScrollArea, since a
+    sound card such as the Fireface has more channels than fit on screen.
+    '''
+    attr settings
+
+    #: {label: name} of the channels to list.
+    attr channels
+
+    #: Returns the sensor (calibration) for a channel name.
+    attr sensor_for
+
+    attr show_gain = True
+
+    layout_constraints => ():
+        widgets = [c for c in self.children if not isinstance(c, Looper)]
+        checks = widgets[0::2]
+        sensors = widgets[1::2]
+        constraints = [
+            vbox(*[hbox(c, s) for c, s in zip(checks, sensors)], spacer,
+                 spacing=5),
+        ]
+        if checks:
+            # Each SensorView's first widget is its type list.
+            constraints.extend([
+                align('width', *checks),
+                align('width', *[s.visible_widgets()[0] for s in sensors]),
+            ])
+        return constraints
+
+    Looper:
+        iterable << sort_channels(view.channels)
+        CheckBox:
+            text = loop_item[0]
+            checked << loop_item[1] not in view.settings.disabled_channels
+            checked ::
+                view.settings.set_channels_enabled([loop_item[1]], checked)
+        SensorView:
+            sensor << view.sensor_for(loop_item[1])
+            enabled << loop_item[1] not in view.settings.disabled_channels
+            mode = 'static'
+            show_label = False
+            show_gain << view.show_gain
+            fill_row = True
+
+
+enamldef ChannelTab(Container): tab:
+    '''
+    A hardware config tab's channel list: a filter field, the matching
+    channels (a scrolling `ChannelList`), and buttons that enable or disable
+    every channel shown at once -- e.g., type 'adat' and disable the whole
+    block on a sound card with dozens of channels. Channels the filter hides
+    keep their enabled state (it lives in `Settings.disabled_channels`).
+    '''
+    attr settings
+
+    #: {label: name} of every channel on the tab.
+    attr channels
+
+    #: Returns the sensor (calibration) for a channel name.
+    attr sensor_for
+
+    attr show_gain = True
+
+    #: {label: name} of the channels matching the filter.
+    attr shown << filter_channels(channels, search.text)
+
+    padding = 0
+
+    constraints = [
+        vbox(search, scroll, hbox(spacer, enable_button, disable_button)),
+    ]
+
+    Field: search:
+        placeholder = 'Filter channels'
+        submit_triggers = ['auto_sync']
+
+    ScrollArea: scroll:
+        horizontal_policy = 'always_off'
+        ChannelList:
+            settings = tab.settings
+            channels << tab.shown
+            sensor_for = tab.sensor_for
+            show_gain = tab.show_gain
+
+    PushButton: enable_button:
+        text = 'Enable shown'
+        clicked ::
+            settings.set_channels_enabled(shown.values(), True)
+
+    PushButton: disable_button:
+        text = 'Disable shown'
+        clicked ::
+            settings.set_channels_enabled(shown.values(), False)
 
 
 enamldef SettingsDialog(Dialog): dialog:
     '''
-    Global (not per-paradigm/per-experiment) hardware settings: which
-    calibration (and, for inputs, gain) to use for each monitorable input
-    channel and each configurable output channel. This is the single
-    source of truth for that configuration -- the main window's Equipment
-    Configuration panel only displays it (read-only); edit it here instead.
+    Global (not per-paradigm/per-experiment) hardware settings: which input
+    and output channels are enabled, and which calibration (and, for
+    inputs, gain) to use for each. This is the single source of truth for
+    that configuration -- the main window's Equipment Configuration panel
+    only displays it (read-only), and lists only the enabled equipment;
+    edit it here instead. Inputs and outputs are on separate tabs, each
+    scrollable and with a filter field (see `ChannelTab`), since a sound
+    card such as the Fireface has many of both.
 
-    A starship does NOT get its own picker under Outputs -- its
-    calibration (and gain) IS the calibration of its own built-in
-    microphone, so it's configured by picking the 'Starship' type on that
-    microphone's own row under Input Channels (named
+    A starship does NOT get its own row under Outputs -- its calibration
+    (and gain) IS the calibration of its own built-in microphone, so it's
+    configured (and enabled) by its microphone's row under Inputs (named
     `<connection>_microphone`, e.g. `starship_A_microphone`); its two
     output channels (primary/secondary) are left at Unity. A speaker has
     no built-in microphone, so it's configured directly under Outputs
     instead. See `Settings.equipment_calibration()`.
     '''
     attr settings
+    attr inputs = list_inputs(raise_error=False)
+    attr outputs = settings.configurable_outputs()
 
-    title = 'Settings'
-    initial_size = (600, 650)
+    title = 'Hardware configuration'
+    initial_size = (650, 650)
 
     Container:
-        layout_constraints => ():
-            input_widgets = input_group.visible_widgets()
-            output_widgets = output_group.visible_widgets()
-            labels = input_widgets[::2] + output_widgets[::2]
+        constraints = [
+            vbox(notebook, action_buttons, spacing=10),
+        ]
 
-            type_combos = []
-            for w in (input_widgets[1::2] + output_widgets[1::2]):
-                type_combos.append(w.visible_widgets()[0])
+        Notebook: notebook:
+            tab_style = 'document'
 
-            return [
-                vbox(input_group, output_group, monitor_group, action_buttons,
-                     spacing=10),
-                align('width', *labels),
-                align('width', *type_combos),
-            ]
+            Page:
+                title = 'Inputs'
+                closable = False
+                Container:
+                    constraints = [
+                        vbox(input_note, input_tab),
+                    ]
+                    Label: input_note:
+                        text = ('Only enabled channels are shown in the main '
+                                'window. A starship is enabled with its '
+                                'microphone.')
+                    ChannelTab: input_tab:
+                        settings = dialog.settings
+                        channels = dialog.inputs
+                        sensor_for = dialog.settings.monitor_input_sensor_for
 
-        GroupBox: input_group:
-            title = 'Input channels'
-            flat = True
-            share_layout = True
+            Page:
+                title = 'Outputs'
+                closable = False
+                Container:
+                    constraints = [
+                        vbox(output_note, output_tab, monitor_group),
+                    ]
+                    Label: output_note:
+                        text = ('Only enabled channels are shown in the main '
+                                'window. Starship outputs are enabled with '
+                                'the starship microphone under Inputs.')
+                    ChannelTab: output_tab:
+                        settings = dialog.settings
+                        channels = dialog.outputs
+                        sensor_for = dialog.settings.output_sensor_for
+                        show_gain = False
 
-            layout_constraints => ():
-                widgets = [c for c in self.children if not isinstance(c, Looper)]
-                rows = zip(widgets[0::2], widgets[1::2])
-                return [vbox(*[hbox(l, v) for l, v in rows], spacing=5)]
+                    GroupBox: monitor_group:
+                        title = 'Output monitor'
+                        flat = True
 
-            Looper:
-                iterable << sorted(list_inputs().items())
-                Label:
-                    text = loop_item[0]
-                SensorView:
-                    sensor << settings.monitor_input_sensor_for(loop_item[1])
-                    mode = 'static'
-                    show_label = False
-                    fill_row = True
-
-        GroupBox: output_group:
-            title = 'Output channels'
-            flat = True
-            share_layout = True
-
-            layout_constraints => ():
-                widgets = [c for c in self.children if not isinstance(c, Looper)]
-                rows = zip(widgets[0::2], widgets[1::2])
-                return [vbox(*[hbox(l, v) for l, v in rows], spacing=5)]
-
-            Looper:
-                iterable << sorted(settings.configurable_outputs().items())
-                Label:
-                    text = loop_item[0]
-                SensorView:
-                    sensor << settings.output_sensor_for(loop_item[1])
-                    mode = 'static'
-                    show_label = False
-                    show_gain = False
-                    fill_row = True
-
-        GroupBox: monitor_group:
-            title = 'Output monitor'
-            flat = True
-            share_layout = True
-
-            Form:
-                padding = 0
-                Label:
-                    text = 'Wired to'
-                ObjectCombo:
-                    # Empty entry = output monitor not wired to any output.
-                    items = [''] + list(list_outputs(raise_error=False).values())
-                    to_string = lambda x: x or 'Not wired'
-                    selected := settings.output_monitor_wiring
+                        Form:
+                            padding = 0
+                            Label:
+                                text = 'Wired to'
+                            ObjectCombo:
+                                # Empty entry = output monitor not wired to
+                                # any output. Disabled outputs are left out,
+                                # except the one already selected.
+                                items << [''] + [
+                                    n for _, n in sort_channels(
+                                        list_outputs(raise_error=False))
+                                    if n not in dialog.settings.disabled_channels
+                                    or n == dialog.settings.output_monitor_wiring
+                                ]
+                                to_string = lambda x: x or 'Not wired'
+                                selected := dialog.settings.output_monitor_wiring
 
         HGroup: action_buttons:
             leading_spacer = spacer(0)
@@ -1043,7 +1266,7 @@ enamldef Main(MainWindow): main:
     attr edit_mode = False
 
     func build_monitor_channels_view(experiment):
-        return [MonitorInputsView(experiment=experiment)]
+        return [MonitorInputsView(experiment=experiment, settings=settings)]
 
     MenuBar:
         Menu:
@@ -1178,7 +1401,8 @@ enamldef Main(MainWindow): main:
                 widgets = [c for c in children[3:] \
                            if not isinstance(c, Looper) \
                            and not isinstance(c, Container)]
-                extra_widgets = [c for c in children[3:] if isinstance(c, Container)]
+                extra_widgets = [c for c in children[3:]
+                                 if isinstance(c, Container) and c.visible]
                 extra_labels = [w.children[0] for w in extra_widgets]
                 zipped = list(zip(
                     widgets[0::4],   # labels
@@ -1198,9 +1422,12 @@ enamldef Main(MainWindow): main:
                     align('left', header[0], *widgets[1::4]),
                     align('left', header[1], *widgets[2::4]),
                     align('left', header[2], *widgets[3::4]),
-                    align('left', eeg_label, *widgets[0::4]),
-                    align('left', eeg_input_name, header[0]),
                 ])
+                if eeg_row.visible:
+                    constraints.extend([
+                        align('left', eeg_label, *widgets[0::4]),
+                        align('left', eeg_input_name, header[0]),
+                    ])
                 return constraints
 
             Label:
@@ -1210,8 +1437,10 @@ enamldef Main(MainWindow): main:
             Label:
                 text = 'Gain'
 
+            # Only enabled equipment (File > Update Hardware Config).
             Looper:
-                iterable << settings.starship_config.keys()
+                iterable << list(enabled_starships(
+                    settings.starship_config, settings.disabled_channels))
                 Label:
                     text = f'Starship {settings.starship_config[loop_item]["label"]}'
                 ObjectCombo:
@@ -1220,8 +1449,8 @@ enamldef Main(MainWindow): main:
                     selected ::
                         settings.starship_config[loop_item]['ear'] = selected
                 #: Read-only -- derived from the matching input channel's
-                #: calibration; configure it via File > Settings (SettingsDialog),
-                #: not here. See Settings.equipment_calibration().
+                #: calibration; configure it via File > Update Hardware Config
+                #: (SettingsDialog), not here. See Settings.equipment_calibration().
                 Label:
                     text << (
                         lambda s, _tick: s.get_calibration().name if s is not None else 'Not configured'
@@ -1232,7 +1461,8 @@ enamldef Main(MainWindow): main:
                     )(settings.equipment_calibration(loop_item, 'Starship'), settings._calibration_tick)
 
             Looper:
-                iterable << settings.speaker_config.keys()
+                iterable << list(enabled_speakers(
+                    settings.speaker_config, settings.disabled_channels))
                 Label:
                     text = f'{settings.speaker_config[loop_item]["label"]}'
                 ObjectCombo:
@@ -1240,7 +1470,8 @@ enamldef Main(MainWindow): main:
                     selected << settings.speaker_config[loop_item]['ear']
                     selected ::
                         settings.speaker_config[loop_item]['ear'] = selected
-                #: Read-only -- configured via File > Settings > Outputs
+                #: Read-only -- configured via File > Update Hardware Config >
+                #: Outputs
                 #: (SettingsDialog), not here. See Settings.equipment_calibration().
                 Label:
                     text << (
@@ -1251,9 +1482,12 @@ enamldef Main(MainWindow): main:
                 Label:
                     text = ''
 
-            Container:
+            #: Hidden on a rig without an EEG amplifier (e.g., MEMR and
+            #: DPOAE only), or with its channel disabled.
+            Container: eeg_row:
                 padding = 0
                 share_layout = True
+                visible << bool(eeg_input_name.choices)
 
                 constraints = [
                     hbox(*self.visible_widgets()),
@@ -1264,7 +1498,9 @@ enamldef Main(MainWindow): main:
                     text ='EEG amplifier'
 
                 ObjectCombo: eeg_input_name:
-                    attr choices = list_input_amplifier_connections()
+                    attr choices << select_enabled(
+                        list_input_amplifier_connections(raise_error=False),
+                        settings.disabled_channels)
                     attr choices_lookup << {v: k for k, v in choices.items()}
                     items << list(choices_lookup)
                     selected << settings.input_amp_config['input_name']
