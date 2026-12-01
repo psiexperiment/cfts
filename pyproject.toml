@@ -29,6 +29,7 @@ dev = ["coloredlogs"]
 
 [project.scripts]
 cfts = "cfts.app.main:cfts"
+cfts-trf-playlist = "cfts.paradigms.trf_util:main"
 
 [project.entry-points."psi.settings"]
 # Lets psi-config (and anything else built on psi) see this

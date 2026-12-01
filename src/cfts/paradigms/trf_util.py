@@ -19,6 +19,13 @@ condition (default blank)
 repeats (default 1)
     Number of times the stimulus plays in its block (e.g., 1 for an hour of
     speech, 10 for a sentence used to estimate the noise ceiling).
+duration (optional, for information only)
+    Duration of the file (s), to help plan blocks. Not used: what plays is
+    read from the file.
+
+``cfts-trf-playlist <folder>`` (`main`) writes a playlist of every sound file
+in a folder, with its duration and the default columns filled in to edit,
+and with ``--fs`` also prepares the files (``psiaudio-prepare-wavs``).
 
 Event log
 ---------
@@ -45,6 +52,9 @@ PLAYLIST_DEFAULTS = {
     'repeats': 1,
 }
 
+#: Columns a playlist may have that are for information only (ignored).
+PLAYLIST_INFO_COLUMNS = ['duration']
+
 
 def load_playlist(filename):
     '''
@@ -64,7 +74,7 @@ def load_playlist(filename):
         raise ValueError(f'Playlist {filename} has no "filename" column')
     if playlist.empty:
         raise ValueError(f'Playlist {filename} is empty')
-    known = set(PLAYLIST_DEFAULTS) | {'filename'}
+    known = set(PLAYLIST_DEFAULTS) | set(PLAYLIST_INFO_COLUMNS) | {'filename'}
     unknown = set(playlist.columns) - known
     if unknown:
         raise ValueError(f'Playlist {filename} has unrecognized columns: '
@@ -413,3 +423,142 @@ def plan(playlist_file, settings, trials, infos):
             for t in trials
         ],
     }
+
+
+################################################################################
+# Playlist template
+################################################################################
+COMMAND = 'cfts-trf-playlist'
+
+
+def find_sound_files(folder, recursive=False):
+    '''
+    Wav and FLAC files in `folder` (and its subfolders if `recursive`),
+    sorted by path. Prepared copies (`wav_cache.CACHE_DIR`) are skipped.
+    '''
+    folder = Path(folder)
+    if not folder.is_dir():
+        raise ValueError(f'{folder} is not a folder')
+    candidates = folder.rglob('*') if recursive else folder.iterdir()
+    return sorted(f for f in candidates
+                  if f.is_file()
+                  and f.suffix.lower() in wav_cache.EXTENSIONS
+                  and wav_cache.CACHE_DIR not in f.relative_to(folder).parts)
+
+
+def make_playlist(folder, output=None, recursive=False, block=1,
+                  condition='', repeats=1, overwrite=False):
+    '''
+    Write a playlist of every sound file in `folder` (see module docstring).
+
+    Parameters
+    ----------
+    folder : {str, Path}
+        Folder with the wav and FLAC files.
+    output : {None, str, Path}
+        Playlist to write. Defaults to ``playlist.csv`` in `folder`. Files
+        are listed relative to the playlist's folder when they are inside it
+        and by absolute path otherwise.
+    recursive : bool
+        Include files in subfolders.
+    block, condition, repeats
+        Value of each column for every file (to edit afterwards). The
+        `duration` column is each file's duration (s, to the millisecond).
+    overwrite : bool
+        Replace `output` if it exists.
+
+    Returns
+    -------
+    output : Path
+        Playlist written.
+    playlist : DataFrame
+        Its contents.
+    '''
+    folder = Path(folder)
+    output = folder / 'playlist.csv' if output is None else Path(output)
+    if output.exists() and not overwrite:
+        raise FileExistsError(f'{output} exists. Use --overwrite to replace '
+                              'it.')
+    files = find_sound_files(folder, recursive)
+    if not files:
+        where = 'or its subfolders ' if recursive else ''
+        raise ValueError(f'No wav or FLAC files in {folder} {where}'.strip())
+
+    base = output.parent.resolve()
+    names = []
+    for f in files:
+        f = f.resolve()
+        try:
+            names.append(f.relative_to(base).as_posix())
+        except ValueError:
+            names.append(str(f))
+    playlist = pd.DataFrame({
+        'filename': names,
+        'block': block,
+        'condition': condition,
+        'repeats': repeats,
+        'duration': [round(wav_cache.source_info(f)['duration'], 3)
+                     for f in files],
+    })
+    output.parent.mkdir(parents=True, exist_ok=True)
+    playlist.to_csv(output, index=False)
+    return output, playlist
+
+
+def format_duration(seconds):
+    '''
+    Duration as h:mm:ss (e.g., ``1:02:03``) or m:ss under an hour.
+    '''
+    seconds = round(seconds)
+    h, rest = divmod(seconds, 3600)
+    m, s = divmod(rest, 60)
+    return f'{h}:{m:02d}:{s:02d}' if h else f'{m}:{s:02d}'
+
+
+def main(argv=None):
+    import argparse
+    parser = argparse.ArgumentParser(
+        prog=COMMAND, allow_abbrev=False,
+        description='Write a TRF playlist of every wav and FLAC file in a '
+        'folder, to edit (block, condition, repeats) before use. With --fs, '
+        f'also prepare the files for playback ({wav_cache.COMMAND}); options '
+        'not listed here (e.g., --force, --silence-threshold) are passed on '
+        f'to {wav_cache.COMMAND}.')
+    parser.add_argument('folder', help='Folder with the sound files')
+    parser.add_argument('-o', '--output', help='Playlist to write (default: '
+                        'playlist.csv in the folder)')
+    parser.add_argument('-r', '--recursive', action='store_true',
+                        help='Include files in subfolders')
+    parser.add_argument('--block', default=PLAYLIST_DEFAULTS['block'],
+                        help='Block of every file (default: %(default)s)')
+    parser.add_argument('--condition', default=PLAYLIST_DEFAULTS['condition'],
+                        help='Condition of every file (default: blank)')
+    parser.add_argument('--repeats', type=int,
+                        default=PLAYLIST_DEFAULTS['repeats'],
+                        help='Repeats of every file (default: %(default)s)')
+    parser.add_argument('--overwrite', action='store_true',
+                        help='Replace the playlist if it exists')
+    parser.add_argument('--fs', type=float, help='Sampling rate (Hz) of the '
+                        'output. If given, the files are prepared for it.')
+    args, prepare_args = parser.parse_known_args(argv)
+    if prepare_args and args.fs is None:
+        parser.error(f'unrecognized arguments: {" ".join(prepare_args)} '
+                     f'(options for {wav_cache.COMMAND} need --fs)')
+    if args.repeats < 1:
+        parser.error('--repeats must be at least 1')
+
+    try:
+        output, playlist = make_playlist(
+            args.folder, args.output, args.recursive, args.block,
+            args.condition, args.repeats, args.overwrite)
+    except (ValueError, FileExistsError) as e:
+        parser.exit(1, f'{COMMAND}: error: {e}\n')
+    total = playlist['duration'].sum()
+    print(f'Wrote {output} ({len(playlist)} files, '
+          f'{format_duration(total)} in all)')
+
+    if args.fs is None:
+        print('Edit it as needed, then prepare the files for playback with:\n'
+              f'  {wav_cache.COMMAND} --fs <output fs> "{output}"')
+    else:
+        wav_cache.main([str(output), '--fs', str(args.fs), *prepare_args])

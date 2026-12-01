@@ -20,10 +20,12 @@ built on top of psiexperiment that includes the following experiments:
   * Sweep (contralateral)
 * Temporal response function (TRF): continuous speech (or other wav or FLAC
   files) with the EEG recorded throughout, and each trial's onset logged to the
-  sample in a BIDS events file. Prepare the files for the output's
-  sampling rate first: `psiaudio-prepare-wavs --fs <output fs>
-  playlist.csv` (see `cfts/paradigms/trf_util.py` for the playlist
-  format).
+  sample in a BIDS events file. `cfts-trf-playlist <folder>` writes a
+  playlist of the folder's sound files to edit (see
+  `cfts/paradigms/trf_util.py` for the format). The files must then be
+  prepared for the output's sampling rate:
+  `psiaudio-prepare-wavs --fs <output fs> playlist.csv`, or add
+  `--fs <output fs>` to `cfts-trf-playlist` to do both at once.
 
 CFTS nominally supports both National Instruments and TDT hardware. Those using National Instruments hardware will have to do some setup work to map the appropriate inputs and outputs as well as ensure that all devices are running off of the same sample clock (to ensure precise timing).
 

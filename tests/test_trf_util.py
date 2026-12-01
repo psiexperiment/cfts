@@ -10,10 +10,11 @@ from scipy.io import wavfile
 
 from psiaudio import wav_cache
 
+from cfts.paradigms import trf_util
 from cfts.paradigms.trf_util import (EVENT_COLUMNS, EVENTS_SIDECAR,
                                      TrialTracker, event_row, expand_trials,
-                                     load_playlist, plan, reference_rms,
-                                     trial_gaps)
+                                     load_playlist, make_playlist, plan,
+                                     reference_rms, trial_gaps)
 
 
 def write_wav(path, samples, fs=1000):
@@ -273,3 +274,102 @@ def test_plan(playlist, infos, stimuli):
     # Serializable as is.
     import json
     json.dumps(result)
+
+
+################################################################################
+# Playlist template
+################################################################################
+def test_make_playlist(stimuli):
+    (stimuli / 'notes.txt').write_text('')
+    output, playlist = make_playlist(stimuli)
+    assert output == stimuli / 'playlist.csv'
+    assert list(playlist['filename']) == ['story.wav']
+    # Loads as is, with the defaults.
+    loaded = load_playlist(output)
+    assert list(loaded['path']) == [stimuli / 'story.wav']
+    assert (loaded['block'][0], loaded['condition'][0],
+            loaded['repeats'][0]) == (1, '', 1)
+
+
+def test_make_playlist_recursive(stimuli):
+    # Prepared copies are not sound files to list.
+    wav_cache.prepare_wav(stimuli / 'story.wav', 1000)
+    _, playlist = make_playlist(stimuli, recursive=True, block=2,
+                                condition='sentence', repeats=10)
+    assert list(playlist['filename']) == ['sentences/a.wav',
+                                          'sentences/b.wav', 'story.wav']
+    loaded = load_playlist(stimuli / 'playlist.csv')
+    assert set(loaded['repeats']) == {10}
+    assert set(loaded['condition']) == {'sentence'}
+
+
+def test_make_playlist_output_elsewhere(stimuli, tmp_path_factory):
+    output = tmp_path_factory.mktemp('other') / 'list.csv'
+    make_playlist(stimuli / 'sentences', output)
+    assert list(load_playlist(output)['path']) == [
+        stimuli / 'sentences/a.wav', stimuli / 'sentences/b.wav']
+
+
+def test_make_playlist_finds_flac(tmp_path):
+    soundfile = pytest.importorskip('soundfile')
+    soundfile.write(tmp_path / 'a.flac', np.zeros(10), 1000)
+    write_wav(tmp_path / 'b.WAV', np.zeros(10))
+    _, playlist = make_playlist(tmp_path)
+    assert list(playlist['filename']) == ['a.flac', 'b.WAV']
+
+
+def test_make_playlist_refuses(stimuli, tmp_path):
+    make_playlist(stimuli)
+    with pytest.raises(FileExistsError, match='overwrite'):
+        make_playlist(stimuli)
+    make_playlist(stimuli, overwrite=True)
+    empty = tmp_path / 'empty'
+    empty.mkdir()
+    with pytest.raises(ValueError, match='No wav or FLAC'):
+        make_playlist(empty)
+
+
+def test_playlist_command(stimuli, capsys):
+    trf_util.main([str(stimuli), '--recursive'])
+    out = capsys.readouterr().out
+    assert '3 files' in out and 'psiaudio-prepare-wavs --fs' in out
+    assert not wav_cache.cache_paths(stimuli / 'story.wav', 1000)[0].exists()
+
+
+def test_playlist_command_prepares(stimuli):
+    # Options it does not know go to psiaudio-prepare-wavs.
+    trf_util.main([str(stimuli), '-r', '--fs', '1000',
+                   '--silence-threshold', '-30'])
+    for name in ('story.wav', 'sentences/a.wav', 'sentences/b.wav'):
+        info = wav_cache.load_prepared_info(stimuli / name, 1000)
+        assert info['active']['threshold'] == -30
+
+
+def test_playlist_command_errors(stimuli):
+    with pytest.raises(SystemExit):
+        # Options for psiaudio-prepare-wavs without --fs.
+        trf_util.main([str(stimuli), '--force'])
+    trf_util.main([str(stimuli)])
+    with pytest.raises(SystemExit):
+        trf_util.main([str(stimuli)])
+
+
+def test_make_playlist_duration(stimuli):
+    _, playlist = make_playlist(stimuli, recursive=True)
+    # 1000 samples at 1 kHz for the sentences, 4000 for the story.
+    assert list(playlist['duration']) == [1.0, 1.0, 4.0]
+    # The column is accepted, and ignored, when the playlist is loaded.
+    loaded = load_playlist(stimuli / 'playlist.csv')
+    assert list(loaded['duration']) == [1.0, 1.0, 4.0]
+
+
+def test_playlist_command_prints_total(stimuli, capsys):
+    trf_util.main([str(stimuli), '-r'])
+    assert '3 files, 0:06 in all' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('seconds, expected', [
+    (0, '0:00'), (59.6, '1:00'), (754, '12:34'), (3723, '1:02:03'),
+])
+def test_format_duration(seconds, expected):
+    assert trf_util.format_duration(seconds) == expected
