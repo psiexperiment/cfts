@@ -48,7 +48,7 @@ from psi.experiment.api import StatusItem
 
 from .trf_util import (EVENTS_SIDECAR, TrialTracker, event_row,
                        expand_trials, load_playlist, plan, reference_rms,
-                       trial_gaps)
+                       summarize_names, trial_gaps)
 
 
 EXPERIMENT = 'trf'
@@ -140,10 +140,15 @@ def configure_trf(event):
             log.error(str(e))
             unprepared.append(path)
     if unprepared:
-        files = ', '.join(p.name for p in unprepared)
+        # Shown in a dialog, so kept short however many files there are:
+        # each file's own reason is in the log above.
+        n = len(unprepared)
+        files = summarize_names(p.name for p in unprepared)
         raise wav_cache.WavCacheError(
-            f'Not prepared for the output sampling rate ({fs} Hz), or changed '
-            f'since they were: {files}. Run: '
+            f'{n} {"file is" if n == 1 else "files are"} not prepared for '
+            f'the output sampling rate ({fs} Hz), or changed since '
+            f'{"it was" if n == 1 else "they were"} ({files}; see the log '
+            f'for details). Run: '
             f'{wav_cache.prepare_command(playlist_file, fs)}')
 
     references = reference_rms(infos, normalization, scope)

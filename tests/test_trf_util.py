@@ -14,7 +14,8 @@ from cfts.paradigms import trf_util
 from cfts.paradigms.trf_util import (EVENT_COLUMNS, EVENTS_SIDECAR,
                                      TrialTracker, event_row, expand_trials,
                                      load_playlist, make_playlist, plan,
-                                     reference_rms, trial_gaps)
+                                     reference_rms, summarize_names,
+                                     trial_gaps)
 
 
 def write_wav(path, samples, fs=1000):
@@ -73,10 +74,36 @@ def test_playlist_absolute_path(stimuli, tmp_path_factory):
     assert load_playlist(path)['path'][0] == stimuli / 'story.wav'
 
 
+def test_playlist_ignores_other_columns(stimuli, caplog):
+    # E.g., calculations added in a spreadsheet, including ones with no
+    # header (which pandas names "Unnamed: N").
+    path = write_playlist(stimuli, 'filename,repeats,level,,\n'
+                          'story.wav,2,60,1.5,x\n')
+    playlist = load_playlist(path)
+    assert 'level' not in playlist
+    assert not any(str(c).startswith('Unnamed') for c in playlist.columns)
+    assert playlist['repeats'][0] == 2
+    assert 'ignoring unrecognized columns: level, Unnamed: 3, Unnamed: 4' \
+        in caplog.text
+
+
+@pytest.mark.parametrize('names, expected', [
+    ([], ''),
+    (['a.wav'], 'a.wav'),
+    (['a.wav', 'b.wav', 'c.wav'], 'a.wav, b.wav, c.wav'),
+    (['a.wav', 'b.wav', 'c.wav', 'd.wav'], 'a.wav, b.wav, c.wav and 1 more'),
+    ([f'{i}.flac' for i in range(500)], '0.flac, 1.flac, 2.flac and 497 more'),
+])
+def test_summarize_names(names, expected):
+    # Error dialogs stay short however many files are listed.
+    assert summarize_names(names) == expected
+    # Accepts any iterable, e.g., a generator of file names.
+    assert summarize_names(iter(names)) == expected
+
+
 @pytest.mark.parametrize('text, match', [
     ('name\nstory.wav\n', 'no "filename" column'),
     ('filename\n', 'empty'),
-    ('filename,level\nstory.wav,60\n', 'unrecognized columns: level'),
     ('filename,repeats\nstory.wav,0\n', 'repeats'),
     ('filename,repeats\nstory.wav,1.5\n', 'repeats'),
     ('filename,repeats\nstory.wav,x\n', 'repeats'),

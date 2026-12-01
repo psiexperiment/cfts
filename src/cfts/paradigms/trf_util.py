@@ -23,6 +23,9 @@ duration (optional, for information only)
     Duration of the file (s), to help plan blocks. Not used: what plays is
     read from the file.
 
+Any other column (e.g., your own calculations) is ignored, with a warning in
+the log naming it, so check the log for a misspelled column name.
+
 ``cfts-trf-playlist <folder>`` (`main`) writes a playlist of every sound file
 in a folder, with its duration and the default columns filled in to edit,
 and with ``--fs`` also prepares the files (``psiaudio-prepare-wavs``).
@@ -56,6 +59,20 @@ PLAYLIST_DEFAULTS = {
 PLAYLIST_INFO_COLUMNS = ['duration']
 
 
+def summarize_names(names, limit=3):
+    '''
+    The first `limit` of `names`, joined by commas, and how many more there
+    are (e.g., "a.wav, b.wav, c.wav and 9 more"). For error messages shown
+    in a dialog, which must stay short however long the list; the full list
+    belongs in the log.
+    '''
+    names = list(names)
+    shown = ', '.join(names[:limit])
+    if len(names) > limit:
+        shown += f' and {len(names) - limit} more'
+    return shown
+
+
 def load_playlist(filename):
     '''
     Read and check a playlist (see module docstring).
@@ -74,11 +91,16 @@ def load_playlist(filename):
         raise ValueError(f'Playlist {filename} has no "filename" column')
     if playlist.empty:
         raise ValueError(f'Playlist {filename} is empty')
+    # Other columns (e.g., calculations added in a spreadsheet, which pandas
+    # names "Unnamed: N" when they have no header) are dropped. They are
+    # logged by name, since a misspelled column (e.g., "repeat") would
+    # otherwise silently fall back to its default.
     known = set(PLAYLIST_DEFAULTS) | set(PLAYLIST_INFO_COLUMNS) | {'filename'}
-    unknown = set(playlist.columns) - known
+    unknown = [c for c in playlist.columns if c not in known]
     if unknown:
-        raise ValueError(f'Playlist {filename} has unrecognized columns: '
-                         f'{", ".join(sorted(unknown))}')
+        log.warning('Playlist %s: ignoring unrecognized columns: %s',
+                    filename, ', '.join(map(str, unknown)))
+        playlist = playlist.drop(columns=unknown)
     for column, default in PLAYLIST_DEFAULTS.items():
         if column not in playlist:
             playlist[column] = default
