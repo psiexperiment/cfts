@@ -157,3 +157,31 @@ def test_session_switching(app):
     for paradigm in ('efr_sam_epoch', 'abr_io_click'):
         with ParadigmSession(paradigm) as session:
             assert session.sequences
+
+
+def test_model_overlay():
+    '''
+    The sequence plot overlays the outputs checked, in the order the session
+    lists them, on one time axis.
+    '''
+    from cfts.inspector.model import InspectorModel
+    # A session without a paradigm behind it.
+    session = ParadigmSession.__new__(ParadigmSession)
+    session.workbench = None
+    session.sequences = {
+        'target': make_sequence(),
+        'probe': make_sequence(itis=(0.02, 0.02)),
+    }
+    model = InspectorModel(session=session, overlay=['target'])
+    model.output = 'target'
+    model.stream_duration = 0.1
+    model.set_overlaid('probe', True)
+    model.set_overlaid('target', True)
+    assert model.overlay == ['target', 'probe']
+    np.testing.assert_array_equal(model.stream('probe'),
+                                  session.sequences['probe'].stream(0, 0.1))
+    np.testing.assert_array_equal(model.stream(), model.stream('target'))
+    probe_t0 = session.sequences['probe'].trials['t0']
+    assert list(model.onsets('probe')['t0']) == list(probe_t0[probe_t0 < 0.1])
+    model.set_overlaid('target', False)
+    assert model.overlay == ['probe']

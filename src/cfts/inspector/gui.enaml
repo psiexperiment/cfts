@@ -2,16 +2,17 @@
 Window of the stimulus inspector. See `cfts.inspector.main`.
 '''
 from atom.api import List, Typed, Value, set_default
-from enaml.core.api import d_
-from enaml.layout.api import hbox, spacer, vbox
+from enaml.core.api import Looper, d_
+from enaml.layout.api import align, hbox, spacer, vbox
 from enaml.stdlib.fields import FloatField
 from enaml.widgets.api import (
-    Container, Field, GroupBox, Label, MainWindow, Notebook, ObjectCombo, Page,
-    PushButton, RawWidget, Splitter, SplitItem,
+    CheckBox, Container, Form, GroupBox, Label, MainWindow, Notebook,
+    ObjectCombo, Page, PushButton, RawWidget, Splitter, SplitItem,
 )
 
 import numpy as np
 import pyqtgraph as pg
+from pyqtgraph.Qt import QtCore
 
 from psi.core.enaml.api import DataFrameTable
 
@@ -24,7 +25,16 @@ pg.setConfigOptions(antialias=True)
 WAVEFORM_PEN = pg.mkPen('k', width=1)
 ENVELOPE_PEN = pg.mkPen((230, 120, 20), width=1)
 RESIDUAL_PEN = pg.mkPen((200, 30, 30), width=1)
-ONSET_PEN = pg.mkPen((30, 100, 200), width=1)
+
+#: Colors of the outputs overlaid in the sequence plot, in turn.
+OVERLAY_COLORS = [
+    (0, 0, 0),
+    (30, 100, 200),
+    (230, 120, 20),
+    (40, 150, 60),
+    (200, 30, 30),
+    (130, 60, 170),
+]
 
 #: Range of levels shown in the spectrum, below its peak (dB).
 SPECTRUM_RANGE = 100
@@ -44,6 +54,21 @@ def column_formats(table):
 
 def preferences_label(path):
     return 'Paradigm defaults' if path is None else path.stem
+
+
+def output_label_text(session, name):
+    sequence = session.sequences[name]
+    if sequence.label == name:
+        return f'{name} ({sequence.channel})'
+    return f'{sequence.label} ({name}, {sequence.channel})'
+
+
+def session_title(session):
+    if session is None:
+        return 'CFTS stimulus inspector'
+    paradigm = session.paradigm
+    settings = preferences_label(session.preferences)
+    return f'{paradigm.title} ({paradigm.name}): {settings}'
 
 
 class PlotWidget(RawWidget):
@@ -135,42 +160,63 @@ class StimulusPlots(PlotWidget):
                            sf[-1] - sf[0])
 
 
+def overlay_color(i):
+    return OVERLAY_COLORS[i % len(OVERLAY_COLORS)]
+
+
 class SequencePlot(PlotWidget):
     '''
-    An excerpt of what the output plays, with the start of each trial marked.
+    An excerpt of what each output in `model.overlay` plays, overlaid on the
+    same time axis, with the start of each of its trials marked in its color.
     '''
     plot = Value()
-    curve = Value()
-    markers = List()
+    legend = Value()
+    items = List()
 
     def make_plots(self):
         self.plot = self.add_plot(0, 'Time (s)', 'Signal (V)')
-        self.curve = self.plot.plot(pen=WAVEFORM_PEN)
-        self.markers = []
-        for name in ('sequence', 'stream_start', 'stream_duration'):
+        self.legend = self.plot.addLegend(offset=(-10, 10))
+        self.items = []
+        for name in ('session', 'overlay', 'normalize', 'stream_start',
+                     'stream_duration'):
             self.model.observe(name, self.redraw)
 
     def redraw(self, event=None):
-        for marker in self.markers:
-            self.plot.removeItem(marker)
-        self.markers = []
-        if self.model.sequence is None:
-            self.curve.setData([], [])
+        for item in self.items:
+            self.plot.removeItem(item)
+        self.items = []
+        self.legend.clear()
+        session = self.model.session
+        if session is None:
             return
-        stream = self.model.stream()
-        fs = self.model.sequence.fs
-        t = self.model.stream_start + np.arange(len(stream)) / fs
-        self.curve.setData(t, stream)
-        for t0 in self.model.onsets()['t0']:
-            marker = pg.InfiniteLine(t0, pen=ONSET_PEN)
-            self.plot.addItem(marker)
-            self.markers.append(marker)
+        normalize = self.model.normalize
+        self.plot.setLabel('left', 'Signal (re. peak)' if normalize
+                           else 'Signal (V)')
+        for i, name in enumerate(self.model.overlay):
+            sequence = session.sequences[name]
+            color = overlay_color(i)
+            stream = self.model.stream(name)
+            if normalize:
+                peak = np.abs(stream).max(initial=0)
+                if peak > 0:
+                    stream = stream / peak
+            t = self.model.stream_start + np.arange(len(stream)) / sequence.fs
+            curve = self.plot.plot(t, stream, pen=pg.mkPen(color, width=1),
+                                   name=sequence.label)
+            self.items.append(curve)
+            onset_pen = pg.mkPen(color, width=1, style=QtCore.Qt.DashLine)
+            for t0 in self.model.onsets(name)['t0']:
+                marker = pg.InfiniteLine(t0, pen=onset_pen)
+                self.plot.addItem(marker)
+                self.items.append(marker)
 
 
 enamldef InspectorWindow(MainWindow): window:
-
+    '''
+    The stimuli of the paradigm the model has loaded (see `LauncherWindow`).
+    '''
     attr model: InspectorModel
-    title = 'CFTS stimulus inspector'
+    title << session_title(window.model.session)
     initial_size = (1400, 900)
 
     closed :: window.model.close()
@@ -178,26 +224,15 @@ enamldef InspectorWindow(MainWindow): window:
     Container:
         constraints = [
             vbox(
-                hbox(paradigm_label, paradigm, preferences_label_, preferences,
-                     fs_label, fs, spl_label, spl, load, spacer),
-                hbox(output_label, output, status, spacer),
+                hbox(output_label, output, status, spacer, fs_label, fs,
+                     spl_label, spl, reload),
                 error,
                 splitter,
             ),
+            align('v_center', output_label, output, status, fs_label, fs,
+                  spl_label, spl, reload),
         ]
 
-        Label: paradigm_label:
-            text = 'Paradigm'
-        ObjectCombo: paradigm:
-            items = sorted(window.model.paradigms)
-            to_string = lambda name: f'{window.model.paradigms[name]} ({name})'
-            selected := window.model.paradigm
-        Label: preferences_label_:
-            text = 'Settings'
-        ObjectCombo: preferences:
-            items << window.model.preferences_choices
-            to_string = preferences_label
-            selected := window.model.preferences
         Label: fs_label:
             text = 'Sampling rate (Hz)'
         FloatField: fs:
@@ -206,9 +241,10 @@ enamldef InspectorWindow(MainWindow): window:
             text = 'Output sensitivity (dB SPL at 1 Vrms)'
         FloatField: spl:
             value := window.model.spl
-        PushButton: load:
-            text = 'Load'
-            clicked :: window.model.load()
+        PushButton: reload:
+            text = 'Reload'
+            tool_tip = 'Set up the paradigm again with these values'
+            clicked :: window.model.reload()
 
         Label: output_label:
             text = 'Output'
@@ -261,9 +297,31 @@ enamldef InspectorWindow(MainWindow): window:
                             Container:
                                 constraints = [
                                     vbox(hbox(start_label, start, dur_label,
-                                              duration, spacer),
-                                         sequence_plot),
+                                              duration, normalize, spacer),
+                                         hbox(vbox(overlay_box, spacer),
+                                              sequence_plot)),
+                                    align('v_center', start_label, start,
+                                          dur_label, duration, normalize),
                                 ]
+                                GroupBox: overlay_box:
+                                    hug_width = 'strong'
+                                    title = 'Outputs'
+                                    tool_tip = 'Outputs to overlay. Every ' \
+                                        'output starts with the experiment, ' \
+                                        'so their trials share one time axis.'
+                                    Looper:
+                                        iterable << list(window.model.session.sequences) \
+                                            if window.model.session else []
+                                        CheckBox:
+                                            text = output_label_text(
+                                                window.model.session, loop.item)
+                                            checked << loop.item in window.model.overlay
+                                            toggled ::
+                                                window.model.set_overlaid(
+                                                    loop.item, change['value'])
+                                CheckBox: normalize:
+                                    text = 'Scale each output to its peak'
+                                    checked := window.model.normalize
                                 Label: start_label:
                                     text = 'Start (s)'
                                 FloatField: start:
@@ -281,3 +339,55 @@ enamldef InspectorWindow(MainWindow): window:
                                 DataFrameTable:
                                     data << window.model.trials
                                     column_info << column_formats(window.model.trials)
+
+
+enamldef LauncherWindow(MainWindow): launcher:
+    '''
+    Pick a paradigm and its saved settings, and open them in an
+    `InspectorWindow`. Inspecting other settings reuses the open window.
+    '''
+    attr model: InspectorModel
+    attr inspector = None
+    title = 'CFTS stimulus inspector'
+
+    func inspect():
+        launcher.model.load()
+        if launcher.model.session is None:
+            return
+        if launcher.inspector is None:
+            launcher.inspector = InspectorWindow(model=launcher.model)
+            launcher.inspector.observe('closed', launcher.inspector_closed)
+            launcher.inspector.show()
+        else:
+            launcher.inspector.send_to_front()
+
+    func inspector_closed(change):
+        launcher.inspector = None
+
+    closed ::
+        if launcher.inspector is not None:
+            launcher.inspector.close()
+        launcher.model.close()
+
+    Container:
+        Form:
+            Label:
+                text = 'Paradigm'
+            ObjectCombo:
+                items = sorted(launcher.model.paradigms)
+                to_string = launcher.model.paradigm_label
+                selected := launcher.model.paradigm
+            Label:
+                text = 'Settings'
+            ObjectCombo:
+                items << launcher.model.preferences_choices
+                to_string = preferences_label
+                selected := launcher.model.preferences
+        Label:
+            text << launcher.model.error
+            visible << bool(launcher.model.error)
+            foreground = 'red'
+        PushButton:
+            text = 'Inspect'
+            enabled << bool(launcher.model.paradigm)
+            clicked :: launcher.inspect()

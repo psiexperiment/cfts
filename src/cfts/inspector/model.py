@@ -4,7 +4,7 @@ State behind the stimulus inspector window.
 import logging
 import traceback
 
-from atom.api import Atom, Dict, Float, List, Str, Typed, Value, observe
+from atom.api import Atom, Bool, Dict, Float, List, Str, Typed, Value, observe
 import numpy as np
 import pandas as pd
 
@@ -52,6 +52,15 @@ class InspectorModel(Atom):
     waveform = Typed(np.ndarray)
     opposite = Value()
 
+    #: Outputs whose sequences are overlaid in the sequence plot. They share a
+    #: time base: each output's trials are timed from the start of the
+    #: experiment, when every queued output starts.
+    overlay = List(Str())
+
+    #: Scale each overlaid sequence to its own peak, so outputs of very
+    #: different levels can be compared.
+    normalize = Bool(False)
+
     #: Start and length (s) of the excerpt of the sequence that is plotted.
     stream_start = Float(0)
     stream_duration = Float(0.25)
@@ -61,6 +70,9 @@ class InspectorModel(Atom):
 
     def _default_paradigms(self):
         return list_paradigms()
+
+    def paradigm_label(self, name):
+        return f'{self.paradigms[name]} ({name})'
 
     def _observe_paradigm(self, event):
         choices = [None]
@@ -73,24 +85,37 @@ class InspectorModel(Atom):
 
     def load(self):
         '''
-        Set up the paradigm with the selected preferences.
+        Set up the selected paradigm with the selected preferences.
         '''
+        self._load(self.paradigm, self.preferences)
+
+    def reload(self):
+        '''
+        Set up the loaded paradigm again (e.g., after changing `fs` or
+        `spl`), whatever is now selected.
+        '''
+        if self.session is not None:
+            self._load(self.session.paradigm.name, self.session.preferences)
+
+    def _load(self, paradigm, preferences):
         if self.session is not None:
             self.session.close()
             self.session = None
         self.sequence = None
         self.output = ''
+        self.overlay = []
         self.error = ''
         try:
-            self.session = ParadigmSession(self.paradigm, self.preferences,
-                                           fs=self.fs, spl=self.spl)
+            self.session = ParadigmSession(paradigm, preferences, fs=self.fs,
+                                           spl=self.spl)
         except Exception as e:
-            log.exception('Could not set up %s', self.paradigm)
+            log.exception('Could not set up %s', paradigm)
             self.error = ''.join(traceback.format_exception_only(e)).strip()
-            self.status = f'Could not set up {self.paradigm}'
+            self.status = f'Could not set up {paradigm}'
             return
         self.output = next(iter(self.session.sequences))
         self._observe_output(None)
+        self.overlay = [self.output]
 
     @observe('output')
     def _observe_output(self, event):
@@ -124,20 +149,48 @@ class InspectorModel(Atom):
                 other = b if self.key == a else a
                 self.opposite = self.sequence.waveform(other)
 
-    def stream(self):
-        if self.sequence is None:
-            return np.array([])
-        return self.sequence.stream(self.stream_start, self.stream_duration)
+    def set_overlaid(self, output, overlaid):
+        '''
+        Add `output` to, or remove it from, the outputs overlaid in the
+        sequence plot, keeping them in the order the session lists them.
+        '''
+        if self.session is None:
+            return
+        names = set(self.overlay)
+        if overlaid:
+            names.add(output)
+        else:
+            names.discard(output)
+        self.overlay = [n for n in self.session.sequences if n in names]
 
-    def onsets(self):
+    def stream(self, output=None):
         '''
-        Trials that start in the plotted excerpt of the sequence.
+        The plotted excerpt of what `output` plays (by default, the output
+        being inspected).
         '''
-        if self.sequence is None:
+        sequence = self._sequence(output)
+        if sequence is None:
+            return np.array([])
+        return sequence.stream(self.stream_start, self.stream_duration)
+
+    def onsets(self, output=None):
+        '''
+        Trials of `output` (by default, the output being inspected) that start
+        in the plotted excerpt of the sequence.
+        '''
+        sequence = self._sequence(output)
+        if sequence is None:
             return None
-        t = self.sequence.trials
+        t = sequence.trials
         ub = self.stream_start + self.stream_duration
         return t[(t['t0'] >= self.stream_start) & (t['t0'] < ub)]
+
+    def _sequence(self, output):
+        if output is None:
+            return self.sequence
+        if self.session is None:
+            return None
+        return self.session.sequences.get(output)
 
     def close(self):
         if self.session is not None:

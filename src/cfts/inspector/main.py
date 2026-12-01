@@ -119,7 +119,7 @@ def main(argv=None):
     from psi.core.app_id import set_app_id
     from .model import InspectorModel
     with enaml.imports():
-        from .gui import InspectorWindow
+        from .gui import LauncherWindow
 
     model = InspectorModel(fs=args.fs, spl=args.spl)
     if args.paradigm:
@@ -127,10 +127,12 @@ def main(argv=None):
         if args.preferences:
             model.preferences = find_preferences(args.paradigm,
                                                  args.preferences)
-        model.load()
     set_app_id('psi.cfts.inspector')
-    window = InspectorWindow(model=model)
-    window.show()
+    launcher = LauncherWindow(model=model)
+    launcher.show()
+    # Given a paradigm, go straight to its stimuli.
+    if args.paradigm:
+        launcher.inspect()
     app.start()
     return 0
 

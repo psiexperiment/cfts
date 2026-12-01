@@ -37,9 +37,12 @@ For TDT hardware, only the RZ6 is currently supported; however, the RZ6 is stand
 (the `.preferences` files the launcher lists), without running the experiment
 or needing any hardware: each stimulus (waveform, envelope, spectrum,
 spectrogram and, where it has a counterpart of opposite polarity, their sum),
-the order they are played in and the intervals between them.
+the order they are played in and the intervals between them. The Sequence tab
+overlays the outputs you check (e.g., the MOC elicitor and probe) on one time
+axis to show their relative timing; check "Scale each output to its peak" to
+compare outputs of very different levels.
 
-    cfts-inspect                                # choose in the window
+    cfts-inspect                                # pick paradigm and settings
     cfts-inspect abr_io "Gerbil - 4 kHz conventional"
     cfts-inspect abr_io --list                  # the saved settings
     cfts-inspect abr_io_click "Gerbil - conventional" --check   # summary only
