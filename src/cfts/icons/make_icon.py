@@ -1,52 +1,51 @@
-import matplotlib as mp
-import matplotlib.pyplot as plt
-from matplotlib import patheffects as pe
+# Generates main-icon.png and main-icon.ico, the icon of the cfts launcher.
+# Run from anywhere:
+#   python make_icon.py
+#
+# The frame, palette and output sizes come from psi.launcher.icons, shared with
+# the other psi programs (pip install psiexperiment[icons]). Only the motif is
+# drawn here: a DPOAE spectrum -- the f1 and f2 primaries plus the smaller
+# 2*f1-f2 distortion product rising from the noise floor -- evoking the
+# otoacoustic emission measurements this suite records, where cftscal's icon
+# has a chirp.
+#
+# The spectrum is one trace over a filled area, like the other signal icons,
+# rather than separate outlined peaks: at 16x16 those blur into three white
+# spikes with no fill showing between their edges.
+from pathlib import Path
+
 import numpy as np
-from PIL import Image
+
+from psi.launcher.icons import make_icon, plot_signal
 
 
-def make_main_icon():
-    fig = plt.figure(frameon=False)
-    fig.set_size_inches(1, 1)
-    ax = plt.Axes(fig, [0, 0, 1, 1])
-    ax.set_axis_off()
-    fig.add_axes(ax)
+HERE = Path(__file__).parent
 
-    background = mp.patches.Rectangle([0, 0], width=1, height=1, facecolor='midnightblue',
-                                       edgecolor='none', transform=ax.transAxes)
-    ax.add_patch(background)
+#: Level of the noise floor the peaks rise from, in data units.
+NOISE_FLOOR = -0.9
 
-    # DPOAE-style spectral peaks: f1, f2 primaries plus the smaller
-    # 2*f1-f2 distortion product, evoking the otoacoustic emission
-    # measurements this suite records.
-    spline_effect = [
-        pe.Stroke(linewidth=5, foreground="white"),
-    ]
-    xs = [0.25, 0.5, 0.75]
-    heights = [0.25, 1.25, 1.0]
-    widths = [0.075, 0.075, 0.075]
-    for x, h, w in zip(xs, heights, widths):
-        poly = np.array([[x - w, -1.5], [x, h], [x + w, -1.5]])
-        patch = mp.patches.Polygon(poly, closed=True, facecolor='cornflowerblue',
-                                    edgecolor='none')
-        ax.add_patch(patch)
-        ax.plot(poly[:, 0], poly[:, 1], color='none', solid_capstyle='round',
-                 solid_joinstyle='round', path_effects=spline_effect)
-    ax.axhline(-1.5, color='white', linewidth=3)
+#: Position and height above the noise floor of each peak (2*f1-f2, f1, f2),
+#: in data units.
+PEAKS = [(0.22, 0.8), (0.5, 1.9), (0.78, 1.6)]
 
-    ax.axis(xmin=-0.05, xmax=1.05, ymin=-1.5, ymax=2.0)
-
-    border = mp.patches.Rectangle([0, 0], width=1, height=1, facecolor='none',
-                                   edgecolor='white', linewidth=10,
-                                   transform=ax.transAxes, zorder=3)
-    ax.add_patch(border)
-    fig.savefig('main-icon.png', transparent=False, bbox_inches='tight')
+#: Half the width of each peak at its base, in data units. Wide enough for the
+#: fill to show inside the peak at 16x16.
+HALF_WIDTH = 0.1
 
 
-def make_ico():
-    im = Image.open('main-icon.png').convert('RGBA')
-    im.save('main-icon.ico', sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64)])
+def spectrum(x):
+    y = np.full_like(x, NOISE_FLOOR)
+    for x0, height in PEAKS:
+        y += height * np.clip(1 - np.abs(x - x0) / HALF_WIDTH, 0, None)
+    return y
 
 
-make_main_icon()
-make_ico()
+def draw(ax):
+    # Start and end beyond the edges of the icon so the trace runs under the
+    # frame rather than ending in a visible cap.
+    x = np.linspace(-0.1, 1.1, 1201)
+    plot_signal(ax, x, spectrum(x))
+
+
+if __name__ == '__main__':
+    make_icon(draw, HERE / 'main-icon.png', HERE / 'main-icon.ico')
