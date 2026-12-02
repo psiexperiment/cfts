@@ -16,6 +16,8 @@ from pyqtgraph.Qt import QtCore
 
 from psi.core.enaml.api import DataFrameTable
 
+from cfts.app.branding import load_app_icon
+
 from . import analysis
 from .model import InspectorModel
 
@@ -217,6 +219,7 @@ enamldef InspectorWindow(MainWindow): window:
     '''
     attr model: InspectorModel
     title << session_title(window.model.session)
+    icon = load_app_icon('inspector-icon')
     initial_size = (1400, 900)
 
     closed :: window.model.close()
@@ -349,6 +352,7 @@ enamldef LauncherWindow(MainWindow): launcher:
     attr model: InspectorModel
     attr inspector = None
     title = 'CFTS stimulus inspector'
+    icon = load_app_icon('inspector-icon')
 
     func inspect():
         launcher.model.load()

@@ -1,9 +1,16 @@
 import importlib.resources
 
 
-def load_app_icon():
+def load_app_icon(name='main-icon'):
     '''
-    Load cfts/icons/main-icon.png as an Enaml `Icon` for window branding.
+    Load one of the icons in cfts/icons as an Enaml `Icon` for window
+    branding.
+
+    Parameters
+    ----------
+    name : str
+        The icon's file name without ``.png``: ``'main-icon'`` for the
+        launcher, ``'inspector-icon'`` for the stimulus inspector.
 
     Uses `importlib.resources` rather than a `__file__`-relative path so
     this keeps working if cfts is ever installed as a zipped wheel.
@@ -12,5 +19,5 @@ def load_app_icon():
     from enaml.image import Image
 
     data = importlib.resources.files('cfts').joinpath(
-        'icons', 'main-icon.png').read_bytes()
+        'icons', f'{name}.png').read_bytes()
     return Icon(images=[IconImage(image=Image(data=data, format='png'))])
