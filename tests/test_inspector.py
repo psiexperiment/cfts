@@ -87,9 +87,11 @@ def test_polarity_pairs_cancel():
                                       sequence.waveform(b)) == 0
     table = analysis.summarize(sequence)
     assert (table['polarity sum (V)'] == 0).all()
-    # 60 dB SPL on a 110 dB SPL/Vrms output is 3.16 mVrms.
-    np.testing.assert_allclose(table['rms (V)'].max(), 10 ** (-50 / 20),
-                               rtol=0.05)
+    # 60 dB SPL on a 110 dB SPL/Vrms output is 3.16 mVrms for the plateau.
+    # Over each 0.5 ms cos^2 ramp the power averages 3/8 of the plateau's, so
+    # the 5 ms burst's mean power is (4 + 2 * 0.5 * 3/8) / 5 of it.
+    expected = 10 ** (-50 / 20) * np.sqrt((4 + 2 * 0.5 * 3 / 8) / 5)
+    np.testing.assert_allclose(table['rms (V)'].max(), expected, rtol=0.01)
 
 
 def test_polarity_pairs_ignore_flags():

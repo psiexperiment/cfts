@@ -24,9 +24,10 @@ PROBE_FREQUENCY = 8000
 MASKER_DURATION = 20e-3
 PROBE_DURATION = 5e-3
 RISE_TIME = 0.5e-3
-#: Gaps (ms, as the selector takes them). Not whole numbers of samples at
-#: every rate, so the ITI has to follow the samples played.
-GAPS_MS = [0.51, 2, 8.33]
+#: Gaps (s: the runner takes values in the item's own units and converts them
+#: to the ms the selector shows). Not whole numbers of samples at every rate,
+#: so the ITI has to follow the samples played.
+GAPS = [0.51e-3, 2e-3, 8.33e-3]
 MASKER_LEVELS = [60, 80]
 PROBE_LEVELS = [60]
 AVERAGES = 4
@@ -97,7 +98,7 @@ def forward_masking(request, routing, results_dir):
             f'{PROBE}_tone_frequency': PROBE_FREQUENCY,
         },
         'selectors': {'default': {
-            GAP: GAPS_MS,
+            GAP: GAPS,
             f'{MASKER}_tone_level': MASKER_LEVELS,
             f'{PROBE}_tone_level': PROBE_LEVELS,
         }},
@@ -123,7 +124,7 @@ def forward_masking(request, routing, results_dir):
     a = analyze_stimuli(run.eeg, fs, md, templates, CONDITIONS, run.epoch_n,
                         run.route_gain_db, run.latency, run.engine)
     check_intervals(a.checks, md.t0.values, fs, 1 / RATE)
-    n_conditions = len(GAPS_MS) * len(MASKER_LEVELS) * len(PROBE_LEVELS) \
+    n_conditions = len(GAPS) * len(MASKER_LEVELS) * len(PROBE_LEVELS) \
         + len(PROBE_LEVELS)
     check_sequence(a.checks, md, CONDITIONS, n_conditions, AVERAGES)
 
