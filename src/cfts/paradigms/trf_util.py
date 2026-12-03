@@ -236,6 +236,29 @@ def reference_rms(infos, normalization, scope):
     return {p: rms for p in infos}
 
 
+def reference_spectrum(infos, normalization, scope):
+    '''
+    Spectrum each file's calibration is weighted by when setting its level.
+
+    Parameters are as for `reference_rms`.
+
+    Returns
+    -------
+    reference : dict
+        Spectrum (frequency, power) to pass as `spectrum` for each path (None
+        to use the file's own). With scope 'corpus', the spectrum of all the
+        files pooled together, so they keep their levels relative to one
+        another (as with `reference_rms`) whatever the shape of the
+        calibration.
+    '''
+    if scope == 'file' or normalization not in ('rms', 'rms_active'):
+        return {p: None for p in infos}
+    if scope != 'corpus':
+        raise ValueError(f'Unrecognized normalization scope: {scope}')
+    spectrum = wav_cache.pooled_spectrum(list(infos.values()))
+    return {p: spectrum for p in infos}
+
+
 ################################################################################
 # Event log
 ################################################################################

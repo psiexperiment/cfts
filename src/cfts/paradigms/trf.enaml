@@ -48,7 +48,7 @@ from psi.experiment.api import StatusItem
 
 from .trf_util import (EVENTS_SIDECAR, TrialTracker, event_row,
                        expand_trials, load_playlist, plan, reference_rms,
-                       summarize_names, trial_gaps)
+                       reference_spectrum, summarize_names, trial_gaps)
 
 
 EXPERIMENT = 'trf'
@@ -152,11 +152,14 @@ def configure_trf(event):
             f'{wav_cache.prepare_command(playlist_file, fs)}')
 
     references = reference_rms(infos, normalization, scope)
-    # One factory per file; the queue's copies of it share its samples.
+    spectra = reference_spectrum(infos, normalization, scope)
+    # One factory per file; the queue's copies of it share its samples. With
+    # RMS normalization, the level is set with the calibration weighted by
+    # the file's (or the corpus's) spectrum.
     factories = {
         path: PreparedWavFileFactory(
             fs, path, level, output.calibration, normalization,
-            references[path], preload=preload)
+            references[path], preload=preload, spectrum=spectra[path])
         for path in paths
     }
 
@@ -198,6 +201,11 @@ def configure_trf(event):
         'level_unit': output.level_unit,
         'normalization': normalization,
         'normalization_scope': scope,
+        # How the calibration sets the level: weighted by the spectrum of
+        # each file (or of the corpus, with scope 'corpus') with RMS
+        # normalization, or at 1 kHz (see psiaudio's PreparedWavFileFactory).
+        'calibration_weighting': 'spectrum'
+        if normalization in ('rms', 'rms_active') else '1 kHz',
         'reference_rms': {str(p): r for p, r in references.items()},
         'alternate_polarity': alternate_polarity,
         'shuffle': shuffle,

@@ -14,7 +14,8 @@ from cfts.paradigms import trf_util
 from cfts.paradigms.trf_util import (EVENT_COLUMNS, EVENTS_SIDECAR,
                                      TrialTracker, event_row, expand_trials,
                                      load_playlist, make_playlist, plan,
-                                     reference_rms, summarize_names,
+                                     reference_rms, reference_spectrum,
+                                     summarize_names,
                                      trial_gaps)
 
 
@@ -200,6 +201,25 @@ def test_reference_rms_corpus(infos):
         assert set(ref) == set(infos)
         for value in ref.values():
             assert value == pytest.approx(expected, rel=1e-5)
+
+
+def test_reference_spectrum_each_file(infos):
+    for normalization in ('rms', 'rms_active', 'pe'):
+        assert set(reference_spectrum(infos, normalization, 'file')
+                   .values()) == {None}
+
+
+def test_reference_spectrum_corpus(infos):
+    # The pooled spectrum: the sum of the files' power in each band.
+    expected = np.sum([wav_cache.file_spectrum(i)[1] for i in infos.values()],
+                      axis=0)
+    for normalization in ('rms', 'rms_active'):
+        ref = reference_spectrum(infos, normalization, 'corpus')
+        assert set(ref) == set(infos)
+        for frequency, power in ref.values():
+            np.testing.assert_allclose(power, expected)
+    # Peak normalization sets the level with the calibration at 1 kHz.
+    assert set(reference_spectrum(infos, 'pe', 'corpus').values()) == {None}
 
 
 def test_reference_rms_corpus_requires_rms(infos):
