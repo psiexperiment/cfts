@@ -25,7 +25,9 @@ built on top of psiexperiment that includes the following experiments:
   `cfts/paradigms/trf_util.py` for the format). The files must then be
   prepared for the output's sampling rate:
   `psiaudio-prepare-wavs --fs <output fs> playlist.csv`, or add
-  `--fs <output fs>` to `cfts-trf-playlist` to do both at once.
+  `--fs <output fs>` to `cfts-trf-playlist` to do both at once. A continuous
+  masker (bandlimited noise for now) can play under the speech for the whole
+  run, at a set SNR re. the speech level.
 
 CFTS nominally supports both National Instruments and TDT hardware. Those using National Instruments hardware will have to do some setup work to map the appropriate inputs and outputs as well as ensure that all devices are running off of the same sample clock (to ensure precise timing).
 

@@ -187,3 +187,65 @@ def test_model_overlay():
     assert list(model.onsets('probe')['t0']) == list(probe_t0[probe_t0 < 0.1])
     model.set_overlaid('target', False)
     assert model.overlay == ['probe']
+
+
+def trf_preferences(tmp_path, masker):
+    '''
+    Settings for the TRF paradigm with a one-file playlist, prepared for `FS`.
+    '''
+    from scipy.io import wavfile
+    from psiaudio import wav_cache
+    rng = np.random.default_rng(0)
+    wav = tmp_path / 'speech.wav'
+    wavfile.write(wav, 16000, (rng.standard_normal(16000) * 0.1)
+                  .astype(np.float32))
+    wav_cache.prepare_wav(wav, FS)
+    playlist = tmp_path / 'playlist.csv'
+    playlist.write_text('filename\nspeech.wav\n')
+    context = {
+        'parameters': {
+            'trf': {
+                'trf_playlist': {'path': str(playlist), 'rove': False},
+                'trf_level': {'expression': '60', 'rove': False},
+            },
+            'trf_masker_row': {
+                'trf_masker': {'expression': repr(masker), 'rove': False},
+                'trf_masker_snr': {'expression': '10', 'rove': False},
+            },
+        },
+        'selectors': {},
+        'meta': {},
+    }
+    filename = tmp_path / 'trf.preferences'
+    filename.write_text(yaml.dump({'context': context}))
+    return filename
+
+
+@pytest.mark.parametrize('masker', [True, False])
+def test_session_trf_masker(app, tmp_path, masker):
+    '''
+    The TRF masker's level follows the speech level and the SNR, its peak
+    counts toward the output's range, and its settings are in the plan.
+    '''
+    filename = trf_preferences(tmp_path, masker)
+    with ParadigmSession('trf', filename, fs=FS) as session:
+        # The level is set by an expression, whatever the token's default.
+        assert session.context['masker_bandlimited_noise_level'] == 50
+        controller = session.workbench.get_plugin('psi.controller')
+        target = controller.get_output('target')
+        run_plan = controller.get_input('trf_trial_log').run_plan
+        settings = run_plan['settings']
+        speech_peak = max(c.source.max_amplitude() for c in
+                          session.sequences['target'].conditions.values())
+        if masker:
+            source = controller.get_output('masker').source
+            assert source is not None
+            assert settings['masker']['token'] == 'bandlimited_noise'
+            assert settings['masker']['level'] == 50
+            assert settings['masker']['settings'][
+                'masker_bandlimited_noise_level'] == 50
+            expected = (speech_peak + source.max_amplitude()) * 1.01
+        else:
+            assert settings['masker'] is None
+            expected = speech_peak * 1.01
+        assert target.channel.expected_range[1] == pytest.approx(expected)

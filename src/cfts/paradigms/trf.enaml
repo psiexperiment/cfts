@@ -16,6 +16,16 @@ with the ``psiaudio-prepare-wavs`` command (see `psiaudio.wav_cache`); the
 experiment will not start otherwise and says what to run. This keeps the
 start fast for long files.
 
+A continuous masker can play on the same output for the whole run, from the
+start of the lead-in until the run stops, through the gaps between trials and
+the breaks between blocks (so the onset of speech is not also the onset of the
+masker). Its type is chosen in the Masker output's menu (bandlimited noise
+for now; register more continuous tokens in `TRFManifest` to offer them).
+Its level is the speech level minus the SNR: the level of each token's level
+parameters is set by an expression and hidden. With RMS normalization the SNR
+compares the RMS levels of speech and masker; with peak normalization the
+speech level is in peSPL. The masker's settings are saved to `trf_plan.json`.
+
 Trials cannot be paused: a paused trial would play again from the start.
 '''
 import logging
@@ -25,9 +35,11 @@ from collections import deque
 import json
 import secrets
 
+import numpy as np
+
 from atom.api import Event, Float, Int, Typed, Value
 from enaml.application import deferred_call
-from enaml.core.api import d_
+from enaml.core.api import Include, d_
 from enaml.widgets.api import Label
 from enaml.workbench.api import Extension
 from enaml.workbench.core.api import Command
@@ -37,14 +49,19 @@ from psiaudio.queue import FIFOSignalQueue
 from psiaudio.stim import PreparedWavFileFactory
 
 from psi.context.api import (BoolParameter, ContextGroup, ContextRow,
-                             EnumParameter, FileParameter, LevelParameter,
-                             Parameter)
+                             EnumParameter, Expression, FileParameter,
+                             LevelParameter, Parameter)
 from psi.controller.api import CALIBRATION_START_WEIGHT, DEFAULT_WEIGHT
-from psi.controller.api import (ContinuousInput, ControllerManifest,
+from psi.controller.api import (ChannelOutOfRange, ContinuousInput,
+                                ContinuousOutput, ControllerManifest,
                                 ExperimentAction, ExperimentEvent,
                                 QueuedEpochOutput)
+from psi.controller.output_commands import prepare_output
+from psi.controller.token_context import (get_parameters,
+                                       level_context_names)
 from psi.data.sinks.api import BinaryStore, SimpleCounter, TableStore
 from psi.experiment.api import StatusItem
+from psi.token.primitives import BandlimitedFIRNoise
 
 from .trf_util import (EVENTS_SIDECAR, TrialTracker, event_row,
                        expand_trials, load_playlist, plan, reference_rms,
@@ -52,6 +69,66 @@ from .trf_util import (EVENTS_SIDECAR, TrialTracker, event_row,
 
 
 EXPERIMENT = 'trf'
+
+#: Level of the masker (see module docstring).
+MASKER_LEVEL = 'trf_level - trf_masker_snr'
+
+
+def masker_level_expressions(output, token):
+    '''
+    Expressions that set every level of the masker's token from the speech
+    level and the SNR, whichever token is selected.
+    '''
+    return [Expression(parameter=name, expression=MASKER_LEVEL)
+            for name in level_context_names(output, token)]
+
+
+def configure_masker(event, level):
+    '''
+    Build the masker's source from its settings, so its peak is known before
+    the output's range is set.
+
+    Returns the masker's peak (V) and what `save_trf_plan` saves about it
+    (0 and None without a masker).
+    '''
+    context = event.workbench.get_plugin('psi.context')
+    controller = event.workbench.get_plugin('psi.controller')
+    if not context.get_value('trf_masker'):
+        return 0, None
+    masker = controller.get_output('masker')
+    if masker.token is None:
+        raise ValueError('Select a masker')
+    snr = context.get_value('trf_masker_snr')
+    values = prepare_output(event, masker)
+    # Every setting of the token, by context name (as plain Python types for
+    # the JSON file).
+    settings = {}
+    for name in get_parameters(masker, masker.token):
+        value = values[name]
+        if isinstance(value, np.generic):
+            value = value.item()
+        settings[name] = value
+    plan = {
+        'token': masker.token.name,
+        'snr': snr,
+        'level': level - snr,
+        'settings': settings,
+    }
+    return masker.source.max_amplitude(), plan
+
+
+def start_masker(event):
+    '''
+    Start the masker, if there is one, at the start of the lead-in.
+    '''
+    context = event.workbench.get_plugin('psi.context')
+    if not context.get_value('trf_masker'):
+        return
+    core = event.workbench.get_plugin('enaml.workbench.core')
+    core.invoke_command('masker.start', parameters={
+        'timestamp': event.parameters.get('timestamp'),
+        'delay': 0,
+    })
 
 
 class TRFTrialLog(ContinuousInput):
@@ -127,6 +204,8 @@ def configure_trf(event):
     output = controller.get_output('target')
     trial_log = controller.get_input('trf_trial_log')
     fs = output.fs
+    # Before the speech is loaded, so a masker error shows up quickly.
+    masker_peak, masker_plan = configure_masker(event, level)
 
     playlist = load_playlist(playlist_file)
     paths = list(dict.fromkeys(playlist['path']))
@@ -182,7 +261,12 @@ def configure_trf(event):
         }
         output.add_factory(factory, 1, gap, metadata)
         max_amplitude = max(max_amplitude, factory.max_amplitude())
-    sf = max_amplitude * 1.01
+    # The masker plays under the speech, so their peaks may add.
+    sf = (max_amplitude + masker_peak) * 1.01
+    if masker_peak and sf > output.channel.max_range[1]:
+        e = ChannelOutOfRange(sf, output.channel.max_range[1])
+        raise ValueError('The speech and masker together are '
+                         f'{e.db:.1f} dB too high.')
     output.channel.expected_range = (-sf, sf)
 
     trial_log.n_trials = len(trials)
@@ -220,6 +304,7 @@ def configure_trf(event):
         # sound reaches the speaker this much later.
         'output_filter_delay': output.channel.filter_delay,
         'expected_duration': total,
+        'masker': masker_plan,
     }
     trial_log.run_plan = plan(playlist_file, settings, trials, infos)
 
@@ -255,6 +340,16 @@ enamldef TRFManifest(ControllerManifest): manifest:
             queue ::
                 trial_log.subscribe_to_queue(self.queue)
 
+        # Plays under the speech for the whole run (see module docstring).
+        ContinuousOutput: masker:
+            name = 'masker'
+            label = 'Masker'
+            target_name = 'system_output'
+            # The token itself rather than the token plugin's lookup: the
+            # context items read it (see `masker_level_expressions`) while
+            # this manifest is set up, before its tokens are registered.
+            token = bandlimited_noise
+
         TRFTrialLog: trial_log:
             name = 'trf_trial_log'
             source_name = 'eeg'
@@ -266,8 +361,22 @@ enamldef TRFManifest(ControllerManifest): manifest:
                 deferred_call(controller.invoke_actions, 'trf_complete')
 
     Extension:
+        id = EXPERIMENT + '.tokens'
+        point = 'psi.token.tokens'
+
+        # The maskers to choose from.
+        # FIR rather than IIR (`BandlimitedNoise`): its level through the
+        # calibration is `level`, which the SNR depends on, and its defaults
+        # work at any output rate of at least 44.1 kHz.
+        BandlimitedFIRNoise: bandlimited_noise:
+            values = {'legacy_level': False}
+
+    Extension:
         id = EXPERIMENT + '.items'
         point = 'psi.context.items'
+
+        Include:
+            objects << masker_level_expressions(masker, masker.token)
 
         ContextGroup:
             name = 'trf'
@@ -372,6 +481,23 @@ enamldef TRFManifest(ControllerManifest): manifest:
                 default = 30
                 scope = 'experiment'
 
+        ContextRow:
+            name = 'trf_masker_row'
+            fmt = ['Continuous masker?', masker_on, 'at SNR', snr, 'dB']
+            group_name = 'trf'
+
+            BoolParameter: masker_on:
+                name = 'trf_masker'
+                label = 'masker'
+                default = False
+                scope = 'experiment'
+
+            Parameter: snr:
+                name = 'trf_masker_snr'
+                label = 'SNR (dB)'
+                default = 0
+                scope = 'experiment'
+
         BoolParameter:
             name = 'trf_preload'
             label = 'Load stimuli into memory before starting'
@@ -390,6 +516,10 @@ enamldef TRFManifest(ControllerManifest): manifest:
         Command:
             id = EXPERIMENT + '.save_plan'
             handler = save_trf_plan
+
+        Command:
+            id = EXPERIMENT + '.start_masker'
+            handler = start_masker
 
     Extension:
         id = EXPERIMENT + '.actions'
@@ -411,6 +541,10 @@ enamldef TRFManifest(ControllerManifest): manifest:
             event = 'experiment_prepare'
             command = EXPERIMENT + '.save_plan'
             weight = DEFAULT_WEIGHT + 1
+
+        ExperimentAction:
+            event = 'engines_configured'
+            command = EXPERIMENT + '.start_masker'
 
         ExperimentAction:
             event = 'engines_configured'
